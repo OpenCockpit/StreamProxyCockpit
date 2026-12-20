@@ -105,6 +105,11 @@ _EPOCH_END_HOLD_SECS = 2.0     # the last window of a content that ends at a CDN
 #                              # player polls the playlist every 5 s; a poll that fell between the two windows got the last window of the movie
 #                              # now and the first window of the ad 5 s later, and the start of that ad was distorted. Every movie -> ad switch
 #                              # whose two windows the player got in one poll was clean (5 of 5).
+# The live playlist has no #EXT-X-DISCONTINUITY tags and no #EXT-X-DISCONTINUITY-SEQUENCE (a vod playlist keeps them). The served
+# timeline never jumps (assign_live_delta shifts every window after a content switch to continue the one before) and the windows still
+# carry the discontinuity indicator in their TS packets, so the decoder is told about the new stream, but hlsdemux does not flush and
+# restart at a tag. With the tags, ad -> movie switches were blocky on the live stream while the timeshift recording of the same windows
+# (one continuous stream, no tags) was clean (2026-12-19; the windows' bytes, counters, audio and the player's queue were ruled out).
 _DISC_STALE_START_TOLERANCE = 45000  # 0.5 s (90 kHz ticks): the audio buffer of the epoch before a discontinuity window's own is that
 #                              # window's audio if it STARTS at the window (within this): the audio rendition did not flag the transition
 #                              # that video did (the ad pods), so the audio epoch runs one behind the video epoch and the new content is
@@ -185,30 +190,22 @@ _LATE_AUDIO_WAIT_FACTOR = 2.0  # _resolve_late_audio_window's retry budget, x se
 #                              # without the pointless tail on a genuine gap.
 _EXACT_EXTINF = True           # the live playlist declares what the windows really are, and never changes it (state.window_durations):
 #                              # #EXTINF is the distance to the start of the next window on the served timeline, not the video pts
-#                              # range (end_pts - start_pts), and #EXT-X-DISCONTINUITY-SEQUENCE counts the tags of this playlist, not
-#                              # the CDN's. Measured on ad breaks (CBS, 2026-11-05): the windows of an ad were declared 4.757 s and are
+#                              # range (end_pts - start_pts). Measured on ad breaks (CBS, 2026-11-05): the windows of an ad were declared 4.757 s and are
 #                              # 5.0 s long (150 frames at 30/s), the programme's are exact (5.000 s). A first version corrected the
 #                              # value only once the next window existed: the newest window of every playlist still had the short
 #                              # one, and a player keeps what it saw first. At the join after an ad the receiver's clock stepped back
 #                              # 0.84 s (/proc/stb/vmpeg/0/pts: the video 0.84 s late against the audio of the programme, which
-#                              # plays while the last pictures of the ad are still shown). The CDN's discontinuity sequence also
-#                              # numbered the same window differently in two playlists in a row (26 and 27). Recordings of the same
-#                              # bytes, played by Enigma2's own player, do not do that. False restores the old values.
-_DISC_AUDIO_PEEK_WAIT = 1.5    # seconds _cut_and_mux_next_window's synchronous audio check
-#                              # waits for a disc-introducing window specifically, instead of
-#                              # the true zero-wait peek this used to be. Motivated directly by
-#                              # production logs: every genuine recovery (audio that was simply
-#                              # about to be appended, a scheduling race against the audio
-#                              # prefetch loop's own ~1-poll-interval cadence, not a real delay)
-#                              # landed in well under 1s. A short bounded wait here catches that
-#                              # common case before ever publishing a silence-muxed window at
-#                              # all - better than today's silence-then-maybe-upgrade dance - at
-#                              # the cost of blocking the video prefetch loop for up to this long,
-#                              # but only at real disc boundaries, not every segment. A genuine,
-#                              # permanent content gap (no audio for this content at all, ever -
-#                              # confirmed in production) isn't helped by any wait length here and
-#                              # still falls through to the same silence + background retry path
-#                              # as before, just 1.5s later than a true zero-wait would have.
+#                              # plays while the last pictures of the ad are still shown). Recordings of the same bytes, played by
+#                              # Enigma2's own player, do not do that. False restores the old EXTINF values (the live playlist has no
+#                              # discontinuity tags either way, see the note at the top of the file).
+_DISC_AUDIO_PEEK_WAIT = 5.0    # seconds _cut_and_mux_next_window's synchronous audio check waits for a disc-introducing window (not
+#                              # for every window), so that the window is published once, with its audio, and not cut without audio and
+#                              # swapped for a version with audio later (_resolve_late_audio_window). The audio of the first window after a
+#                              # switch to the movie of a Pluto channel comes 3-4.5 s after its video segment (with a 1.5 s wait: swaps
+#                              # 0.2-2.8 s later, 2026-12-19). 5.0 s is the value of the clean session of 2026-12-19 (chosen by the user,
+#                              # 1.5 was tried and set back). The wait blocks the video prefetch loop at real disc boundaries only. A
+#                              # permanent gap (no audio for the content at all) is not helped by any wait and falls through to the silence +
+#                              # background retry path, this long later.
 _HANDLE_SEGMENT_DEADLINE_FACTOR = 1.0  # _handle_segment's provisional-wait deadline,
 #                              # x seg_duration. Was 4.0 (~20s on a 5s channel) until a
 #                              # 2026-07-17 incident: a content-transition segment whose
@@ -307,7 +304,7 @@ _SILENCE_MAX_SECS = 20         # the silence _ffmpeg_mux makes for a window with
 #   poll interval  = seg_duration / 5        (≈5× per segment)
 #   fetch timeout  = seg_duration × 0.8
 #   audio wait     = seg_duration × 1.6      (CDN lag spikes to ~1.4×, +~1 s margin)
-#   audio wait @disc = _DISC_AUDIO_PEEK_WAIT (~1.5s; a short bounded peek, not a
+#   audio wait @disc = _DISC_AUDIO_PEEK_WAIT (5 s; a bounded peek, not a
 #     true zero-wait - long enough to catch the common case (audio that was
 #     simply about to be appended, a sub-second scheduling race - see that
 #     constant's own comment) before ever publishing a silence-muxed window,
@@ -960,7 +957,7 @@ class _ChannelState:
                  '_cc_resync_pending', '_last_playlist_out', '_last_segment_out',
                  '_pending_audio_floors', '_vod_complete', '_video_preload', '_video_first_playlist',
                  '_live_delta', '_live_expected', '_live_prev_end', '_live_gap',
-                 '_window_delta', '_shift_cache', '_extinf', '_disc_before', '_disc_count', '_last_cut_at',
+                 '_window_delta', '_shift_cache', '_extinf', '_disc_count', '_window_tails', '_last_cut_at',
                  '_log_stats', '_epoch_end_hold')
 
     @property
@@ -1083,7 +1080,7 @@ class _ChannelState:
         self._live_gap = _LIVE_GAP_TICKS  # measured distance between one window's end and the next one's start
         self._window_delta: dict = {}    # chunk_seq -> the shift of that window
         self._extinf: dict = {}          # chunk_seq -> the #EXTINF the live playlist declares for it, decided once (see window_durations)
-        self._disc_before: dict = {}     # chunk_seq -> how many windows with a discontinuity were published before it
+        self._window_tails: dict = {}    # chunk_seq -> (last continuity counter of each PID, windows since a discontinuity window), see _check_window_start
         self._disc_count = 0             # the windows with a discontinuity published so far
         self._epoch_end_hold: 'list | None' = None   # [first seq, last seq, deadline, logged]: windows not yet in the playlist, see _EPOCH_END_HOLD_SECS
         self._last_cut_at: 'float | None' = None   # time.monotonic() of the last live window that was cut
@@ -1279,12 +1276,8 @@ class _ChannelState:
         self._window_delta[seq] = self._live_delta
         while len(self._window_delta) > _MAX_SEG_CACHE:
             self._window_delta.pop(next(iter(self._window_delta)))
-        # for #EXT-X-DISCONTINUITY-SEQUENCE of the playlist (see _EXACT_EXTINF): the number of the transitions in front of a window
-        self._disc_before[seq] = self._disc_count
         if is_disc:
             self._disc_count += 1
-        while len(self._disc_before) > _MAX_SEG_CACHE:
-            self._disc_before.pop(next(iter(self._disc_before)))
         # What the debug log shows of the step (it is not used otherwise): the jump of the real timeline from the end of the window before
         # to the start of this one, and what the player sees of it - the distance of the served start to the served end of the window
         # before, which is about one frame (the gap) in a timeline that does not jump.
@@ -1303,7 +1296,7 @@ class _ChannelState:
         self._live_gap = _LIVE_GAP_TICKS
         self._window_delta.clear()
         self._extinf.clear()
-        self._disc_before.clear()
+        self._window_tails.clear()
         self._shift_cache.clear()
 
     def window_durations(self, seqs: list, metas: dict, deltas: dict) -> dict:
@@ -1886,7 +1879,7 @@ def _slice_audio_for_window(state: '_ChannelState', epoch: int, start_pts: int, 
     stale-epoch gating here (a disc window takes a buffer one epoch back only if
     it begins at the window, see _DISC_STALE_START_TOLERANCE) - callers pass their own explicit *wait_secs*
     for the disc case (see _cut_and_mux_next_window's short bounded
-    _DISC_AUDIO_PEEK_WAIT and _resolve_late_audio_window's much longer
+    _DISC_AUDIO_PEEK_WAIT (5 s) and _resolve_late_audio_window's much longer
     _LATE_AUDIO_WAIT_FACTOR budget); the state.seg_duration*1.6 default
     below only actually applies to an ordinary, non-disc window whose
     caller didn't specify one. Returns (sliced_bytes, actual_a_start_pts,
@@ -1999,6 +1992,7 @@ def _resolve_late_audio_window(channel_id: str, state: '_ChannelState', chunk_se
         # _segment_is_disc both trust as "a real transition happened here".
         muxed = _ffmpeg_mux(video_slice, aslice, state, is_disc=is_disc_window, track_cc=False,
                             v_pts=start_pts if v_pts is None else v_pts, a_pts=a_pts)
+        swapped = False
         with state._lock:
             if chunk_seq in state._ready_segs:
                 state._ready_segs[chunk_seq] = muxed
@@ -2014,6 +2008,9 @@ def _resolve_late_audio_window(channel_id: str, state: '_ChannelState', chunk_se
                 # size), not a content-transition flag.
                 state._cc_resync_pending = True
                 logger.debug('%s/%s: late-audio window upgrade applied', channel_id, chunk_seq)
+                swapped = True
+        if swapped:
+            _check_window_start(channel_id, state, chunk_seq, muxed, is_disc_window, upgraded=True)    # not with the lock held (it takes it)
     finally:
         state.clear_provisional(chunk_seq)
         state.remove_pending_audio_floor(epoch, start_pts)
@@ -2045,6 +2042,137 @@ def _audio_range(chain: 'tuple[int, int] | None', epoch: int, start_pts: int, en
             and chain[1] < end_pts):
         start_pts = chain[1]
     return start_pts, end_pts
+
+
+def _video_payload(data: bytes) -> bytearray:
+    """The payload of the first video PID in the first 400 packets of raw MPEG-TS *data* (PES headers included)."""
+    pid = None
+    es = bytearray()
+    for off in range(0, min(len(data) - 187, 188 * 400), 188):
+        if data[off] != 0x47:
+            continue
+        this_pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2]
+        afc = (data[off + 3] >> 4) & 3
+        if not afc & 1:
+            continue
+        pl = off + 4 + (1 + data[off + 4] if afc & 2 else 0)
+        if pid is None:
+            if (data[off + 1] >> 6) & 1 and data[pl:pl + 3] == b'\x00\x00\x01' and (data[pl + 3] & 0xF0) == 0xE0:
+                pid = this_pid
+            else:
+                continue
+        if this_pid == pid:
+            es += data[pl:off + 188]
+    return es
+
+
+def _nal_units(es: bytearray) -> list:
+    """The NAL units (without start code) of an Annex B stream, in order."""
+    units = []
+    pos = es.find(b'\x00\x00\x01')
+    while pos != -1 and pos + 3 < len(es):
+        nxt = es.find(b'\x00\x00\x01', pos + 3)
+        units.append(bytes(es[pos + 3:nxt if nxt != -1 else len(es)]).rstrip(b'\x00'))
+        pos = nxt
+    return units
+
+
+def _pictures_before_idr(data: bytes) -> str:
+    """The pictures that come before the first IDR picture in decode order, as letters (I, P, B): '' if the data starts on it.
+
+    Such pictures belong to the GOP before: when the content before them is a different one (a switch), they cannot be
+    decoded. 'no IDR' if the first 400 packets hold none, '?' for a picture whose type cannot be read.
+    """
+    letters = ''
+    for nal in _nal_units(_video_payload(data)):
+        kind = nal[0] & 0x1F if nal else 0
+        if kind == 5:
+            return letters
+        if kind != 1 or len(nal) < 3:
+            continue
+        # slice header: first_mb_in_slice, slice_type (both exp-golomb); a slice with first_mb 0 starts a picture
+        bits = ''.join(format(c, '08b') for c in nal[1:6])
+        first = bits.find('1')
+        if first != 0:                                   # first_mb_in_slice > 0: another slice of the same picture
+            continue
+        rest = bits[1:]
+        zeros = rest.find('1')
+        if zeros < 0 or len(rest) < 2 * zeros + 1:
+            letters += '?'
+            continue
+        slice_type = (1 << zeros) - 1 + (int(rest[zeros + 1:2 * zeros + 1], 2) if zeros else 0)
+        letters += 'PBI'[slice_type % 5] if slice_type % 5 < 3 else '?'
+    return 'no IDR'
+
+
+def _cc_ranges(data: bytes) -> dict:
+    """{pid: [first CC of a packet with payload, its packet has the discontinuity indicator, last CC]} of raw MPEG-TS *data*.
+
+    All packets are read: a PID that is sparse (PAT, PMT, SDT, the sound) has its last packet anywhere in the window, not necessarily near
+    its end, and a counter taken from elsewhere makes the next window look like a jump (a window is about 9000 packets, 5 ms)."""
+    ranges = {}
+    for off in range(0, len(data) - 187, 188):
+        if data[off] != 0x47:
+            continue
+        pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2]
+        afc = (data[off + 3] >> 4) & 3
+        flagged = bool(afc & 2 and data[off + 4] and data[off + 5] & 0x80)
+        if not afc & 1:
+            if pid not in ranges and flagged:
+                ranges[pid] = [None, True, None]       # adaptation field only: the flag belongs to the first packet with payload
+            continue
+        cc = data[off + 3] & 0x0F
+        entry = ranges.get(pid)
+        if entry is None:
+            ranges[pid] = [cc, flagged, cc]
+        else:
+            if entry[0] is None:
+                entry[0] = cc
+            entry[2] = cc
+    return {pid: entry for pid, entry in ranges.items() if entry[0] is not None}
+
+
+_WINDOW_TAILS_KEPT = 8    # windows whose last counters are kept (state._window_tails)
+
+
+def _check_window_start(channel_id: str, state: '_ChannelState', seq: int, muxed: bytes, is_disc: bool, upgraded: bool = False):
+    """Log how a window joins the one before it, for the blocky distortion after a switch: whether the continuity counters carry on
+    (a jump without the discontinuity indicator makes the demuxer drop the picture it was assembling) and whether the window starts on
+    an IDR picture. Logged for the first 2 windows after a discontinuity window and whenever a counter jumps. A window that is swapped
+    for a version with late audio (*upgraded*, muxed without the counter chain) is compared with the window before it too, and its
+    counters replace the ones the window after it was compared with. Not called with the lock of *state* held."""
+    try:
+        ranges = _cc_ranges(muxed)
+        last = {pid: entry[2] for pid, entry in ranges.items()}
+        with state._lock:
+            tails = state._window_tails
+            before_tail = tails.get(seq - 1)
+            own = tails.get(seq)
+            since = 0 if is_disc or before_tail is None else before_tail[1] + 1
+            if upgraded and own is not None:
+                since = own[1]
+            tails[seq] = (last, since)
+            while len(tails) > _WINDOW_TAILS_KEPT:
+                tails.pop(min(tails))
+        jumps = []
+        if before_tail is not None:
+            for pid, (first, flagged, _last) in ranges.items():
+                before = before_tail[0].get(pid)
+                if before is not None and first != (before + 1) % 16 and not flagged:
+                    jumps.append('pid %d expected %d got %d' % (pid, (before + 1) % 16, first))
+        counters = 'continuity counter JUMP without discontinuity flag (%s)' % ', '.join(jumps[:4]) if jumps else 'counters continue'
+        if upgraded:
+            logger.debug('%s/%s: window swapped for the version with audio: %s, counters of its end now %s',
+                         channel_id, seq, counters, ' '.join('%d:%d' % (pid, cc) for pid, cc in sorted(last.items())))
+            return
+        if jumps or since < 2:
+            before_idr = _pictures_before_idr(muxed)
+            logger.debug('%s/%s: window start: %s | %s%s',
+                         channel_id, seq, counters,
+                         'starts on an IDR picture' if not before_idr else 'pictures before the first IDR: %s' % before_idr,
+                         ' (window after a discontinuity window)' if since == 1 else '')
+    except (IndexError, ValueError, KeyError) as exc:
+        logger.debug('%s/%s: window start check failed: %s', channel_id, seq, exc)
 
 
 def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
@@ -2173,6 +2301,7 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
                  f'{(a_pts - actual_start) / 90.0:+.0f}ms' if a_pts is not None else '-', ring_windows, window_delta, state._live_gap,
                  ','.join(disc_reasons) or '-',
                  f"{step['served_gap'] / 90.0:+.0f}ms" if step['served_gap'] is not None else '-', audio_wait)
+    _check_window_start(channel_id, state, chunk_seq, muxed, is_disc)
     if is_disc:
         # Everything at one place for a transition (the lines of the two renditions, the audio and the timeline are far apart in the log
         # otherwise): what the real timeline did, what the shift made of it, and what audio the window got from which epoch.
@@ -3591,6 +3720,61 @@ _AUTO_MASTER_RETRIES = 2      # extra attempts after a still-failing master fetc
 _AUTO_MASTER_RETRY_DELAY = 1.0  # seconds between those attempts
 
 
+def _structural_lines(vtext: str, channel_id: str) -> list:
+    """The lines of the CDN's variant playlist that the playlist of this proxy keeps: its structural tags (#EXTM3U, #EXT-X-VERSION,
+    #EXT-X-TARGETDURATION, ...). The proxy writes the segment lines, #EXT-X-MEDIA-SEQUENCE and, for a vod channel only, the discontinuity
+    tags itself (_window_lines), so the CDN's own are dropped (a live playlist has no discontinuity tags at all, see the note at the top
+    of the file)."""
+    dropped_prefixes = (
+        '#EXT-X-KEY:',
+        '#EXT-X-MEDIA-SEQUENCE:',
+        '#EXTINF:',
+        # A VOD source's own manifest carries #EXT-X-PLAYLIST-TYPE:VOD
+        # and/or #EXT-X-ENDLIST - copying either straight through
+        # tells GStreamer's hlsdemux "this is the complete asset",
+        # taking whatever partial window this proxy has advertised
+        # so far (often just one chunk, this early in production) at
+        # face value as the *entire* movie. Confirmed in production:
+        # playback stops dead after exactly that one chunk, with no
+        # further playlist re-poll, because there was never a
+        # correctness reason for hlsdemux to ask for more. A live
+        # CDN playlist never carries either tag to begin with, so
+        # stripping them here is a no-op there.
+        '#EXT-X-PLAYLIST-TYPE:',
+    )
+    dropped_lines = ('#EXT-X-DISCONTINUITY', '#EXT-X-ENDLIST')
+    drop_disc_seq = not channel_id.startswith('vod')  # no tags, see the note at the top of the file
+    out = []
+    for line in vtext.splitlines():
+        stripped = line.strip()
+        if (stripped.startswith(dropped_prefixes)
+                or stripped in dropped_lines
+                or (drop_disc_seq and stripped.startswith('#EXT-X-DISCONTINUITY-SEQUENCE:'))
+                or (stripped and not stripped.startswith('#'))):
+            continue
+        out.append(line)
+    return out
+
+
+def _window_lines(channel_id: str, advertise_seqs: list, window_meta: dict, live_durations: 'dict | None') -> list:
+    """The playlist lines of the windows *advertise_seqs*: #EXTINF and the address of each. A vod playlist has #EXT-X-DISCONTINUITY in front of
+    a window that starts a new content; a live playlist has none: its served timeline is continuous, and hlsdemux flushed and restarted at the
+    tag, which made the ad -> movie switches blocky (2026-12-19)."""
+    out = []
+    for cseq in advertise_seqs:
+        meta = window_meta.get(cseq)
+        if meta is None:
+            continue
+        duration = max(0.0, (meta.end_pts - meta.start_pts) / 90000.0)
+        if live_durations is not None and cseq in live_durations:
+            duration = live_durations[cseq]   # decided once per window, see _ChannelState.window_durations
+        if meta.is_disc and channel_id.startswith('vod'):
+            out.append('#EXT-X-DISCONTINUITY')
+        out.append(f'#EXTINF:{duration:.3f},')
+        out.append(f'http://{PROXY_HOST}:{PROXY_PORT}/seg/{channel_id}/{cseq}.ts')
+    return out
+
+
 class HLSProxyHandler(BaseHTTPRequestHandler):
     """Handles three URL patterns:
 
@@ -4008,35 +4192,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
         # #EXT-X-KEY is dropped unconditionally - the proxy always decrypts
         # before serving, so hlsdemux must never attempt a second
         # decryption pass on the cleartext output.
-        dropped_prefixes = (
-            '#EXT-X-KEY:',
-            '#EXT-X-MEDIA-SEQUENCE:',
-            '#EXTINF:',
-            # A VOD source's own manifest carries #EXT-X-PLAYLIST-TYPE:VOD
-            # and/or #EXT-X-ENDLIST - copying either straight through
-            # tells GStreamer's hlsdemux "this is the complete asset",
-            # taking whatever partial window this proxy has advertised
-            # so far (often just one chunk, this early in production) at
-            # face value as the *entire* movie. Confirmed in production:
-            # playback stops dead after exactly that one chunk, with no
-            # further playlist re-poll, because there was never a
-            # correctness reason for hlsdemux to ask for more. A live
-            # CDN playlist never carries either tag to begin with, so
-            # stripping them here is a no-op there.
-            '#EXT-X-PLAYLIST-TYPE:',
-        )
-        dropped_lines = ('#EXT-X-DISCONTINUITY', '#EXT-X-ENDLIST')
-        # the CDN's count of its own transitions does not belong to the tags of this playlist (see _EXACT_EXTINF)
-        drop_disc_seq = _EXACT_EXTINF and not channel_id.startswith('vod')
-        out = []
-        for line in vtext.splitlines():
-            stripped = line.strip()
-            if (stripped.startswith(dropped_prefixes)
-                    or stripped in dropped_lines
-                    or (drop_disc_seq and stripped.startswith('#EXT-X-DISCONTINUITY-SEQUENCE:'))
-                    or (stripped and not stripped.startswith('#'))):
-                continue
-            out.append(line)
+        out = _structural_lines(vtext, channel_id)
 
         # Advertise roughly the same live-window size as the CDN's own
         # variant playlist (len(vsegs)) - Enigma2 expects a small sliding
@@ -4046,21 +4202,12 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
             advertise_seqs = state.advertised_seqs(window_size, channel_id)
             window_meta = dict(state._window_meta)
             window_delta = {seq: state._window_delta.get(seq, 0) for seq in advertise_seqs}
-            disc_before = state._disc_before.get(advertise_seqs[0]) if advertise_seqs else None
-            first_meta = window_meta.get(advertise_seqs[0]) if advertise_seqs else None
-            if disc_before is not None and first_meta is not None and first_meta.is_disc:
-                disc_before += 1   # its own tag stands in front of it: the number of a window counts that one too
 
         media_seq = advertise_seqs[0] if advertise_seqs else state._next_chunk_seq
         insert_at = 1 if out and out[0].strip() == '#EXTM3U' else 0
         out.insert(insert_at, f'#EXT-X-MEDIA-SEQUENCE:{media_seq}')
         live_durations = None
         if _EXACT_EXTINF and not channel_id.startswith('vod'):
-            # The number of the transitions in front of the first window of this playlist, counted from the tags that this
-            # playlist has (a segment has the number of the one before it, plus one for a tag in front of it). The CDN's
-            # number runs ahead of ours by one at times, which numbered the same window differently in two playlists in a row.
-            if disc_before is not None:
-                out.insert(insert_at + 1, f'#EXT-X-DISCONTINUITY-SEQUENCE:{disc_before}')
             live_durations = state.window_durations(advertise_seqs, window_meta, window_delta)
         if channel_id.startswith('vod'):
             # Without #EXT-X-ENDLIST/#EXT-X-PLAYLIST-TYPE:VOD (deliberately
@@ -4084,20 +4231,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
             # there, not a bug to override.
             out.insert(insert_at + 1, '#EXT-X-START:TIME-OFFSET=0,PRECISE=YES')
 
-        for cseq in advertise_seqs:
-            meta = window_meta.get(cseq)
-            if meta is None:
-                continue
-            duration = max(0.0, (meta.end_pts - meta.start_pts) / 90000.0)
-            if live_durations is not None and cseq in live_durations:
-                duration = live_durations[cseq]   # decided once per window, see _ChannelState.window_durations
-            if meta.is_disc:
-                out.append('#EXT-X-DISCONTINUITY')
-            out.append(f'#EXTINF:{duration:.3f},')
-            out.append(
-                f'http://{PROXY_HOST}:{PROXY_PORT}'
-                f'/seg/{channel_id}/{cseq}.ts'
-            )
+        out.extend(_window_lines(channel_id, advertise_seqs, window_meta, live_durations))
 
         if (channel_id.startswith('vod') and state._vod_complete and advertise_seqs
                 and state.last_requested_seq() >= advertise_seqs[-1]):
@@ -4118,12 +4252,11 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
             now = time.monotonic()
             published = state._log_stats.published_at.get(advertise_seqs[-1])
             disc_windows = [s for s in advertise_seqs if s in window_meta and window_meta[s].is_disc]
-            # disc_seq: the #EXT-X-DISCONTINUITY-SEQUENCE that it declares (the number of the transitions in front of its first window),
-            # disc_at: the windows that have a #EXT-X-DISCONTINUITY tag in front of them
-            logger.debug('%s: playlist offered: segments %s-%s (%d), newest published %s ago, discontinuities %d (windows %s), disc_seq=%s, built in %.2fs',
+            # discontinuities: the windows that mark a content switch (the live playlist has no tags for them, a vod playlist has)
+            logger.debug('%s: playlist offered: segments %s-%s (%d), newest published %s ago, discontinuities %d (windows %s), built in %.2fs',
                          channel_id, advertise_seqs[0], advertise_seqs[-1], len(advertise_seqs),
                          f'{now - published:.1f}s' if published is not None else '-',
-                         len(disc_windows), ','.join(str(s) for s in disc_windows) or '-', disc_before if disc_before is not None else '-',
+                         len(disc_windows), ','.join(str(s) for s in disc_windows) or '-',
                          now - t_begin)
             _log_health(channel_id, state, now)
 
