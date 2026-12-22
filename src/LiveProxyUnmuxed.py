@@ -2145,17 +2145,17 @@ def _check_window_start(channel_id: str, state: '_ChannelState', seq: int, muxed
             for pid, (first, flagged, _last) in ranges.items():
                 before = before_tail[0].get(pid)
                 if before is not None and first != (before + 1) % 16 and not flagged:
-                    jumps.append('pid %d expected %d got %d' % (pid, (before + 1) % 16, first))
-        counters = 'continuity counter JUMP without discontinuity flag (%s)' % ', '.join(jumps[:4]) if jumps else 'counters continue'
+                    jumps.append(f'pid {pid} expected {(before + 1) % 16} got {first}')
+        counters = f"continuity counter JUMP without discontinuity flag ({', '.join(jumps[:4])})" if jumps else 'counters continue'
         if upgraded:
             logger.debug('%s/%s: window swapped for the version with audio: %s, counters of its end now %s',
-                         channel_id, seq, counters, ' '.join('%d:%d' % (pid, cc) for pid, cc in sorted(last.items())))
+                         channel_id, seq, counters, ' '.join(f'{pid}:{cc}' for pid, cc in sorted(last.items())))
             return
         if jumps or since < 2:
             before_idr = _pictures_before_idr(muxed)
             logger.debug('%s/%s: window start: %s | %s%s',
                          channel_id, seq, counters,
-                         'starts on an IDR picture' if not before_idr else 'pictures before the first IDR: %s' % before_idr,
+                         'starts on an IDR picture' if not before_idr else f'pictures before the first IDR: {before_idr}',
                          ' (window after a discontinuity window)' if since == 1 else '')
     except (IndexError, ValueError, KeyError) as exc:
         logger.debug('%s/%s: window start check failed: %s', channel_id, seq, exc)
