@@ -177,7 +177,7 @@ class HLSPlaylist:
                     cur_key_url = urljoin(base_url, raw_uri) if raw_uri else None
                     iv_str = HLSPlaylist.attr_value('IV', stripped)
                     cur_iv = (bytes.fromhex(iv_str[2:].zfill(32))
-                              if iv_str and iv_str.startswith('0x') else None)
+                              if iv_str and iv_str[:2].lower() == '0x' else None)
                 elif method == 'NONE':
                     cur_key_url = None
                     cur_iv = None

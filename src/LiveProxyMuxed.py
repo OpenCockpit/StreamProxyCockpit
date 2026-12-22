@@ -42,7 +42,7 @@ from urllib.parse import urljoin
 from .AES128 import AES128
 from .Debug import logger
 from .HLSParser import HLSPlaylist
-from .LiveProxyUnmuxed import PROXY_HOST, PROXY_PORT, _FFMPEG, _FFMPEG_TIMEOUT, _fetch, _first_pts, _patch_continuity, _redact, resolved_master_url
+from .LiveProxyUnmuxed import PROXY_HOST, PROXY_PORT, _FFMPEG, _FFMPEG_TIMEOUT, _fetch, _first_pts, _patch_continuity, _redact, pick_by_bandwidth, resolved_master_url, video_quality
 from .RecordingProxyUnmuxed import _PTS_MASK, _rewrite_timeline, _segment_is_disc
 from .TSRemap import remap_pids
 
@@ -79,7 +79,7 @@ MediaPlaylist = namedtuple('MediaPlaylist', 'target segments endlist unsupported
 # ── Playlist parsing ──────────────────────────────────────────────────────────
 
 def _variant_urls(text: str, base: str) -> 'list[str]':
-    """Variant playlist urls of a master playlist, highest bandwidth first."""
+    """Variant playlist urls of a master playlist, highest bandwidth first (see _chosen_variant for the one that is played)."""
     variants = []
     lines = [ln.strip() for ln in text.splitlines()]
     for i, line in enumerate(lines):
@@ -630,8 +630,9 @@ def _first_video_pid(ts: bytes) -> 'int | None':
 class _MuxedChannel:
     """Follows one muxed channel and keeps a ring of container-continuous segments."""
 
-    def __init__(self, channel_id: str, master_url_getter, headers_getter=None, inherit: 'Optional[_MuxedChannel]' = None):
+    def __init__(self, channel_id: str, master_url_getter, headers_getter=None, inherit: 'Optional[_MuxedChannel]' = None, first_master=None):
         self.channel_id = channel_id
+        self._first_master = first_master             # the master playlist /auto fetched a moment ago: the first look at it needs no request
         self._master_url_getter = master_url_getter   # current master url (it may be refreshed under us)
         self._headers_getter = headers_getter         # current request headers of the channel (dict), or None
         self.cond = threading.Condition()
@@ -824,7 +825,9 @@ class _MuxedChannel:
 
     def _media_url(self) -> 'str | None':
         master_url = self._master_url_getter()
-        text = _fetch(master_url, timeout=_PLAYLIST_TIMEOUT, tag='muxed:master', headers=self._headers()) if master_url else None
+        text, self._first_master = self._first_master, None
+        if not text:
+            text = _fetch(master_url, timeout=_PLAYLIST_TIMEOUT, tag='muxed:master', headers=self._headers()) if master_url else None
         if not text or not text.lstrip().startswith('#EXTM3U'):
             return None
         # relative addresses are relative to where the playlist was finally fetched from, after the redirects of the
@@ -833,9 +836,12 @@ class _MuxedChannel:
         if '#EXT-X-STREAM-INF' not in text:
             return master_url
         variants = _variant_urls(text, master_url)
-        logger.debug('%s: master playlist variants (highest first, the first is played): %s',
-                     self.channel_id, _variant_summary(text))
-        return variants[0] if variants else None
+        quality = video_quality()
+        # (highest first: the index of the variant of a setting is counted from the other end)
+        chosen = pick_by_bandwidth([-n for n in range(len(variants))], quality) if variants else -1
+        logger.debug('%s: master playlist variants (highest first): %s | video quality %s: variant %s is played',
+                     self.channel_id, _variant_summary(text), quality, chosen + 1)
+        return variants[chosen] if chosen >= 0 else None
 
     def _loop(self):
         media_url = None
@@ -1163,14 +1169,15 @@ def get_channel(channel_id: str) -> '_MuxedChannel | None':
     return channel
 
 
-def ensure_channel(channel_id: str, master_url_getter, headers_getter=None, inherit: 'Optional[_MuxedChannel]' = None) -> _MuxedChannel:
+def ensure_channel(channel_id: str, master_url_getter, headers_getter=None, inherit: 'Optional[_MuxedChannel]' = None, first_master=None) -> _MuxedChannel:
     """The running pipeline of *channel_id*, started if there is none (idempotent, like register_channel).
 
-    *inherit*: the pipeline this one replaces; a new one continues its timeline (see _MuxedChannel)."""
+    *inherit*: the pipeline this one replaces; a new one continues its timeline (see _MuxedChannel).
+    *first_master*: the text of the master playlist that was just fetched (a new pipeline uses it instead of asking for it again)."""
     with _lock:
         channel = _channels.get(channel_id)
         if channel is None or channel.closed:
-            channel = _MuxedChannel(channel_id, master_url_getter, headers_getter, inherit)
+            channel = _MuxedChannel(channel_id, master_url_getter, headers_getter, inherit, first_master)
             _channels[channel_id] = channel
             channel.start()
     channel.touch()
@@ -1196,10 +1203,10 @@ def _redirect(handler, location: str):
     handler.end_headers()
 
 
-def handle_auto(handler, channel_id: str, state):
+def handle_auto(handler, channel_id: str, state, master_text=None):
     """/auto for a channel without a separate audio rendition: start the pipeline and point the player at it, or
     at the CDN as before if the stream can't be processed."""
-    channel = ensure_channel(channel_id, lambda: resolved_master_url(state), lambda: state.headers)
+    channel = ensure_channel(channel_id, lambda: resolved_master_url(state), lambda: state.headers, first_master=master_text)
     status = channel.wait_ready(START_TIMEOUT)
     if status == 'ok':
         logger.debug('%s: muxed stream - served through LiveProxyMuxed', channel_id)

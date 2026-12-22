@@ -45,8 +45,8 @@ _SEQ_REPROCESS_WINDOW = 10     # how far behind the current base seq the video-p
 #                              # monotonically forever, and once a seq reappears its
 #                              # #EXT-X-DISCONTINUITY flag must be re-evaluated rather than
 #                              # silently reusing whatever was decided the first time that seq
-#                              # number was seen. Confirmed in production (pre-windowed-mux
-#                              # design, when this dedup lived in assign_audio_epoch): at
+#                              # number was seen. Confirmed in production (the design before
+#                              # the windowed mux): at
 #                              # _MAX_SEG_CACHE width it kept returning a long-stale epoch for a
 #                              # repeating seq while video_epoch (whose own dedup already used
 #                              # this narrow window) correctly kept advancing across each real
@@ -82,8 +82,7 @@ _AUDIO_BUFFER_RETAIN_EPOCHS = 1  # closed _RenditionBuffer epochs kept, beyond t
 #                              # one, purely so _slice_audio_for_window's one-epoch-back
 #                              # fallback (the audio rendition's own disc tag landing a
 #                              # segment or two late relative to video's) has something to
-#                              # search - matches the exact fallback depth pop_audio_for_pts
-#                              # used to allow via its own allow_stale_epoch gate.
+#                              # search.
 _MAX_AUDIO_EPOCH_LAG = 2       # how far behind (or ahead) video_epoch and audio_epoch may
 #                              # drift, checked in _cut_and_mux_next_window whenever a
 #                              # window's audio search misses, before treating it as a real,
@@ -150,29 +149,20 @@ _MAX_AUDIO_BUFFER_BYTES = 50_000_000  # hard per-buffer size backstop, checked i
 #                              # prevent) would otherwise grow without bound for as long as
 #                              # its epoch's prefetch thread keeps appending to it. Should
 #                              # essentially never trigger with that resync in place; sized
-#                              # generously (roughly the old fixed-size audio ring's own
-#                              # worst-case footprint, _MAX_AUDIO_RING x a typical ~1-2MB
-#                              # segment) so it only ever bites as a true backstop, not a
-#                              # routine eviction path competing with trim_before's own.
+#                              # generously (some 25-50 audio segments of 1-2 MB) so it only
+#                              # ever bites as a true backstop, not a routine eviction path
+#                              # competing with trim_before's own.
 _VIDEO_BUFFER_RETAIN_MARGIN_BYTES = 400000  # bytes of already-cut video kept behind the
-#                              # trim point in the current _RenditionBuffer, so the narrowed
-#                              # on-demand fallback in _handle_segment can still re-derive a
-#                              # just-produced window without a fresh CDN re-fetch.
+#                              # trim point in the current _RenditionBuffer. It was kept for an
+#                              # on-demand fallback of _handle_segment that re-derived a window
+#                              # from the buffer; that fallback is gone (_handle_segment re-serves
+#                              # the last window, see _serveLastSegment), nothing reads it now.
 _AUDIO_FETCH_WORKERS = 4       # parallel audio segment fetch threads
 _AUDIO_PREPOPULATE_CAP = 10    # max segments _handle_playlist's synchronous first-request
-#                              # pre-populate pass fetches. Deliberately well below
-#                              # _MAX_AUDIO_RING (unlike the old cap, which was
-#                              # _MAX_AUDIO_RING itself): that left the ring already at
-#                              # 100% capacity, with nothing yet consumed, before either
-#                              # pre-fetch thread had even started - so the very next
-#                              # segment _audio_prefetch_loop added (still within its own
-#                              # _PREFETCH_LEAD_SEGMENTS bound) evicted real, not-yet-played
-#                              # audio instead of something video had already used. Observed
-#                              # in production on VOD as steady mid-playback audio loss
-#                              # starting a few dozen segments in. Capping this well under
-#                              # _MAX_AUDIO_RING leaves headroom so _PREFETCH_LEAD_SEGMENTS
-#                              # - which already paces the background loop to roughly track
-#                              # real playback position - can actually do its job.
+#                              # pre-populate pass fetches: a small head start, the background
+#                              # audio pre-fetch (paced by _PREFETCH_LEAD_SEGMENTS) brings the
+#                              # rest. A VOD playlist lists the whole asset; fetching all of it
+#                              # here held the playlist response past hlsdemux's timeout.
 _LATE_AUDIO_WAIT_FACTOR = 2.0  # _resolve_late_audio_window's retry budget, x seg_duration.
 #                              # Was 6.0 (~30s on a 5s channel) on the theory that widening it
 #                              # "costs nothing since it never blocks the critical path" - true,
@@ -227,7 +217,7 @@ _HANDLE_SEGMENT_DEADLINE_FACTOR = 1.0  # _handle_segment's provisional-wait dead
 #                              # spending live-window real time. Capped to roughly one
 #                              # segment's worth so a stuck segment can cost at most ~1
 #                              # segment of the live window, not several.
-_COLD_START_FIRST_SEGMENT_WAIT = 5.0  # seconds _handle_playlist waits, on a channel's
+_COLD_START_FIRST_SEGMENT_WAIT = 20.0  # seconds _handle_playlist waits, on a channel's
 #                              # very first playlist request only, for segment 0 to
 #                              # actually be ready before replying at all. Observed in
 #                              # production: GStreamer's hlsdemux gave up with an
@@ -249,6 +239,14 @@ _COLD_START_FIRST_SEGMENT_WAIT = 5.0  # seconds _handle_playlist waits, on a cha
 #                              # gap) exactly as before this existed - no regression
 #                              # risk for a channel that's still legitimately slow
 #                              # past this budget.
+#                              # 20 s, was 5 s (2026-12-21): on a slow line (2-3 Mbit/s for
+#                              # a 2.6 Mbit/s stream) the first 1.5 MB video segment took
+#                              # 5.9 s, the 5 s expired, the playlist went out with no
+#                              # segment in it and hlsdemux ended the pipeline with
+#                              # "Invalid manifest", the zap after a reboot never played. The
+#                              # player waits for a playlist for HTTP_TIMEOUT (60 s,
+#                              # servicemp3.cpp); the wait ends as soon as the first window
+#                              # is ready, so a normal zap is not slower.
 _VOD_COLD_START_MIN_SEGMENTS = 2  # VOD only (was 3; 1 froze shortly after the start - see the stall below): _handle_playlist's cold-start wait holds
 #                              # out for at least this many ready segments (not just
 #                              # the first one) before replying, up to
@@ -432,8 +430,8 @@ def _scan_ts_index(ts_bytes: bytes) -> 'tuple[list[tuple[int, int]], bytes | Non
     deliberately kept callable outside any lock: the per-packet scan is the
     expensive part of appending a segment to a _RenditionBuffer, and doing
     it while holding state._lock would stall every other thread's
-    concurrent add/cut/trim call the same way logger.debug() would (see
-    pop_audio_for_pts's own reasoning for logging outside the lock).
+    concurrent add/cut/trim call (the same reason logger.debug() is not
+    called with the lock held).
     """
     pts_offsets = []
     pat_pmt = None
@@ -486,10 +484,13 @@ class _RenditionBuffer:
     boundaries instead of requiring one whole discrete segment to match
     another.
 
-    A PTS index (pts_list/off_list, kept sorted by construction - see
-    append()) is built incrementally alongside each append so cut() can
-    binary-search for byte offsets instead of rescanning the whole buffer
-    on every call.
+    A PTS index (pts_list/off_list) is built incrementally alongside each
+    append so cut() can binary-search for byte offsets instead of
+    rescanning the whole buffer on every call. append() keeps the segments
+    in order (a segment that starts before the end of the buffer is
+    refused); within a video segment the index is not sorted (B-frames are
+    sent before the pictures they are shown after), see cut() and
+    _mux_whole_video_segment for what that means for a bisect.
     """
     __slots__ = ('epoch', 'is_disc_epoch', 'first_window_emitted',
                  'data', 'pts_list', 'off_list',
@@ -498,13 +499,13 @@ class _RenditionBuffer:
 
     def __init__(self, epoch: int, is_disc_epoch: bool):
         self.epoch = epoch
-        self.is_disc_epoch = is_disc_epoch   # False only for an epoch-resync correction (see
+        self.is_disc_epoch = is_disc_epoch   # False for an epoch-resync correction (see
         #                                    # _cut_and_mux_next_window) - a bookkeeping fix, not
-        #                                    # a confirmed real transition. Every other caller,
-        #                                    # including a freshly (re)started thread's very
-        #                                    # first buffer, passes True - see that call site's
-        #                                    # own comment for why a fresh buffer is disc-like
-        #                                    # on every axis that matters here.
+        #                                    # a confirmed real transition - and for the first audio
+        #                                    # buffer of a channel (_append_audio). A freshly
+        #                                    # (re)started video thread's first buffer passes True -
+        #                                    # see that call site's own comment for why a fresh
+        #                                    # buffer is disc-like on every axis that matters here.
         self.first_window_emitted = False    # gates is_disc to exactly the first window cut from this buffer
         self.data = bytearray()
         self.pts_list: list = []
@@ -650,9 +651,7 @@ class _RenditionBuffer:
 
     def trim_before(self, pts: int, retain_bytes: int = 0):
         """Drop the consumed prefix (bounding memory), keeping *retain_bytes*
-        behind the trim point so the narrowed on-demand fallback in
-        _handle_segment can still re-derive a just-produced window without
-        a fresh CDN re-fetch (see _VIDEO_BUFFER_RETAIN_MARGIN_BYTES).
+        behind the trim point (see _VIDEO_BUFFER_RETAIN_MARGIN_BYTES).
         """
         i = bisect.bisect_left(self.pts_list, pts)
         if i <= 0:
@@ -1033,7 +1032,7 @@ class _ChannelState:
         #                                 # (see _patch_continuity); written only by the video
         #                                 # prefetch thread, in seq order, so unlike most other
         #                                 # fields here it needs no lock of its own.
-        self._cc_resync_pending = False  # set by _resolve_late_audio when it overwrites an
+        self._cc_resync_pending = False  # set by _resolve_late_audio_window when it overwrites an
         #                                 # already-chained segment with different content
         #                                 # (silence -> real audio) after the fact; consumed by
         #                                 # the video prefetch loop to force its next segment's
@@ -1096,13 +1095,10 @@ class _ChannelState:
         #                                 # _handle_playlist finally advertise #EXT-X-ENDLIST
         self._pending_audio_floors: 'list[tuple[int, int]]' = []  # (epoch, start_pts) for
         #                                 # every _resolve_late_audio_window retry currently in
-        #                                 # flight - see add_pending_audio_floor/audio_trim_floor.
-        #                                 # Registered synchronously by _cut_and_mux_next_window
-        #                                 # (not inside the spawned retry thread itself - that
-        #                                 # would leave a gap between "window published as
-        #                                 # uncovered" and "floor actually registered" for a
-        #                                 # concurrent trim to slip through) the moment a window
-        #                                 # is published uncovered, removed by the retry's own
+        #                                 # flight - see mark_provisional/audio_trim_floor.
+        #                                 # Registered in the step that publishes a window
+        #                                 # uncovered (not in the retry thread: a trim could
+        #                                 # slip in before it runs), removed by the retry's own
         #                                 # finally block when it concludes either way.
 
     def current_audio_epoch(self) -> int:
@@ -1221,11 +1217,10 @@ class _ChannelState:
     def has_ready_segs(self) -> bool:
         """True once the video prefetch loop has produced anything at all.
 
-        Lets _handle_playlist distinguish "prefetch hasn't caught up to
-        this one specific new segment yet" (worth a short wait - see
-        is_ready's use) from "this channel just registered and nothing has
-        been fetched at all yet" (must not wait, or the very first playlist
-        response would come back empty and stall live-start).
+        Lets _handle_playlist tell the first playlist of a channel, which
+        waits for the first window (_COLD_START_FIRST_SEGMENT_WAIT, for VOD
+        _VOD_COLD_START_MIN_SEGMENTS) and starts the VOD video preload, from
+        the later ones.
         """
         with self._lock:
             return bool(self._ready_segs)
@@ -1356,9 +1351,16 @@ class _ChannelState:
                 self._shift_cache.pop(next(iter(self._shift_cache)))
         return out
 
-    def mark_provisional(self, seq: int):
+    def mark_provisional(self, seq: int, epoch: int, start_pts: int):
         """Record that _ready_segs[seq] is a silence-muxed placeholder with a
-        _resolve_late_audio_window upgrade in flight, not the final AV mux.
+        _resolve_late_audio_window upgrade in flight, not the final AV mux, and
+        register the start of the audio that upgrade still needs (see
+        audio_trim_floor).
+
+        The caller holds self._lock and calls this in the same locked step that
+        puts the window into _ready_segs: a window that is in the playlist
+        before it is marked was served as it was (silence) to a request that
+        came in between, and the upgrade was never played.
 
         _handle_segment consults this so its existing wait loop actually
         waits for the upgrade instead of returning the placeholder the
@@ -1375,28 +1377,16 @@ class _ChannelState:
         (e.g. during a burst of several transitions close together) and
         letting _handle_segment treat an unresolved upgrade as finished.
         """
-        with self._lock:
-            self._provisional_segs.add(seq)
+        self._provisional_segs.add(seq)
+        self._pending_audio_floors.append((epoch, start_pts))
 
     def clear_provisional(self, seq: int):
         """Mark seq's _resolve_late_audio_window retry concluded (upgraded or not)."""
         with self._lock:
             self._provisional_segs.discard(seq)
 
-    def add_pending_audio_floor(self, epoch: int, start_pts: int):
-        """Register that a _resolve_late_audio_window retry is still waiting
-        to cover [start_pts, ...) of *epoch*'s audio buffer.
-
-        See audio_trim_floor - a later window's own successful audio match
-        on the same buffer must not trim away bytes this retry still needs,
-        even though the trim is otherwise perfectly safe from the later
-        window's own point of view.
-        """
-        with self._lock:
-            self._pending_audio_floors.append((epoch, start_pts))
-
     def remove_pending_audio_floor(self, epoch: int, start_pts: int):
-        """Undo add_pending_audio_floor once a retry concludes, either way."""
+        """Undo the floor of mark_provisional once a retry concludes, either way."""
         with self._lock:
             try:
                 self._pending_audio_floors.remove((epoch, start_pts))
@@ -1744,9 +1734,9 @@ def _ensure_pipeline(channel_id: str, state: '_ChannelState') -> bool:
 def _prune_audio_bufs(state: '_ChannelState'):
     """Bound state._audio_bufs to the current epoch's buffer plus
     _AUDIO_BUFFER_RETAIN_EPOCHS closed ones, additionally dropping any
-    closed buffer older than seg_duration * _LATE_AUDIO_WAIT_FACTOR -
-    mirrors the depth/age bounds the old audio ring (_MAX_AUDIO_RING /
-    _MAX_AUDIO_EPOCH_LAG / add_audio's max_age pruning) used to enforce.
+    closed buffer older than seg_duration * _LATE_AUDIO_WAIT_FACTOR (the
+    longest a late-audio retry can still need it); closed buffers video has
+    not reached yet are kept regardless (_MAX_UNCONSUMED_AUDIO_EPOCHS).
 
     Also caps every buffer - open or closed - to _MAX_AUDIO_BUFFER_BYTES
     regardless of whether it's ever been successfully matched: the
@@ -1796,14 +1786,13 @@ def _append_audio(state: '_ChannelState', channel_id: str, seq: int, disc: bool,
     """Append a freshly-fetched, decrypted audio segment's bytes into the
     current (or a freshly-opened) audio _RenditionBuffer.
 
-    Mirrors the old assign_audio_epoch's exactly-once-per-seq disc dedup
-    (see _SEQ_REPROCESS_WINDOW) via state._audio_disc_seqs_seen, and the old
-    add_audio's already-queued dedup (both the one-shot playlist
-    pre-population pass and the ongoing background audio pre-fetch thread
-    parse the same playlist independently and both start from the first
-    segment) via state._audio_appended_seqs - without the latter, the two
-    could append the same seq's bytes twice into a buffer, corrupting its
-    PTS index.
+    A disc tag bumps the audio epoch once per seq (state._audio_disc_seqs_seen,
+    see _SEQ_REPROCESS_WINDOW), and a seq is appended once
+    (state._audio_appended_seqs): the one-shot playlist pre-population pass
+    and the background audio pre-fetch thread parse the same playlist
+    independently and both start from the first segment - without that
+    dedup the two could append the same seq's bytes twice into a buffer,
+    corrupting its PTS index.
 
     Callers must invoke this in strictly ascending *seq* order relative to
     each other (see _audio_prefetch_loop's and _handle_playlist's own
@@ -1832,7 +1821,8 @@ def _append_audio(state: '_ChannelState', channel_id: str, seq: int, disc: bool,
             earlier_end = state._audio_bufs[0].pts_list[-1] if state._audio_bufs and state._audio_bufs[0].pts_list else None
             state._audio_epoch += 1
             for b in state._audio_bufs:
-                b.mark_closed()
+                if b.closed_at is None:   # a buffer closed before keeps its time: its age is what _prune_audio_bufs drops it by
+                    b.mark_closed()
             state._audio_bufs.insert(0, _RenditionBuffer(state._audio_epoch, is_disc_epoch=True))
             audio_disc = (state._audio_epoch, state._video_epoch, earlier_end)
         state._audio_disc_seqs_seen.add(seq)
@@ -1870,10 +1860,9 @@ def _slice_audio_for_window(state: '_ChannelState', epoch: int, start_pts: int, 
                             ) -> 'tuple[bytes | None, int | None, bool]':
     """Slice audio bytes covering [start_pts, end_pts) for one output window.
 
-    Replaces pop_audio_for_pts's discrete nearest-match search: searches
-    state._audio_bufs for a buffer tagged *epoch* (or one epoch back,
-    unless *is_disc_window* - the same reset-PTS coincidence-risk exemption
-    pop_audio_for_pts gated via allow_stale_epoch) whose continuous PTS
+    Searches state._audio_bufs for a buffer tagged *epoch* (or one epoch
+    back, restricted for a *is_disc_window*: reset PTS can coincide with
+    old content) whose continuous PTS
     index already covers the full requested range, waiting up to
     *wait_secs* for a buffer to catch up. *is_disc_window* only affects the
     stale-epoch gating here (a disc window takes a buffer one epoch back only if
@@ -1895,8 +1884,7 @@ def _slice_audio_for_window(state: '_ChannelState', epoch: int, start_pts: int, 
     A buffer of *epoch* that is closed gets nothing more, what it has of the
     range is taken.
 
-    Unlike the old segment-granularity match, there is no "nearest but
-    outside tolerance" concept here: either some buffer's continuous index
+    There is no "nearest but outside tolerance" match: either some buffer's continuous index
     already spans the exact range needed, or it doesn't yet (worth
     retrying) or never will (a genuine content gap - see silence-injection
     fallback in _ffmpeg_mux).
@@ -1959,8 +1947,7 @@ def _resolve_late_audio_window(channel_id: str, state: '_ChannelState', chunk_se
                                video_slice: bytes, epoch: int, start_pts: int, end_pts: int,
                                is_disc_window: bool, v_pts: 'int | None' = None):
     """Background retry for a window whose audio wasn't covered yet at cut
-    time - replaces _resolve_late_audio, retargeted at a PTS range instead
-    of a single discrete segment match.
+    time, for the PTS range of the window.
 
     Runs off the critical path with the extended _LATE_AUDIO_WAIT_FACTOR
     budget, giving the audio rendition's own disc tag (or just ordinary CDN
@@ -1996,8 +1983,7 @@ def _resolve_late_audio_window(channel_id: str, state: '_ChannelState', chunk_se
         with state._lock:
             if chunk_seq in state._ready_segs:
                 state._ready_segs[chunk_seq] = muxed
-                # See _resolve_late_audio's original comment (now here): the
-                # bytes actually served for chunk_seq just changed, so
+                # The bytes actually served for chunk_seq just changed, so
                 # state._cc_state's baseline (still whatever the discarded
                 # silence version ended at, since this call deliberately
                 # didn't chain into it - track_cc=False above) needs the
@@ -2281,6 +2267,8 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
             state._window_meta.pop(k, None)
         ring_windows = len(state._ready_segs)
         window_delta = state._window_delta.get(chunk_seq)
+        if not covered:
+            state.mark_provisional(chunk_seq, vbuf.epoch, a_from)
         if is_disc:
             audio_buffers = [(buf.epoch, buf.pts_list[0], buf.pts_list[-1]) for buf in state._audio_bufs if buf.pts_list]
     state.note_published(chunk_seq)
@@ -2317,12 +2305,7 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
                      ' '.join(f'e{epoch}:{first}..{last}' for epoch, first, last in audio_buffers), state._disc_count)
 
     if not covered:
-        state.mark_provisional(chunk_seq)
-        # Registered here, synchronously, not inside the spawned thread -
-        # see add_pending_audio_floor's own comment for why that gap would
-        # matter (a concurrent trim landing between "published uncovered"
-        # and "retry thread actually running" would slip through otherwise).
-        state.add_pending_audio_floor(vbuf.epoch, a_from)
+        # (marked provisional when it was published, see mark_provisional)
         threading.Thread(
             target=_resolve_late_audio_window,
             args=(channel_id, state, chunk_seq, vslice, vbuf.epoch, a_from, a_to, is_disc, actual_start),
@@ -2491,6 +2474,8 @@ def _mux_whole_video_segment(channel_id: str, state: '_ChannelState', epoch: int
         state._ready_segs[chunk_seq] = muxed
         state._window_meta[chunk_seq] = _WindowMeta(epoch, v_pts, v_end_pts, is_disc)
         state.assign_live_delta(chunk_seq, v_pts, v_end_pts, is_disc)
+        if not covered:
+            state.mark_provisional(chunk_seq, epoch, v_pts)
         while len(state._ready_segs) > _MAX_SEG_CACHE:
             k, _ = state._ready_segs.popitem(last=False)
             state._window_meta.pop(k, None)
@@ -2500,12 +2485,7 @@ def _mux_whole_video_segment(channel_id: str, state: '_ChannelState', epoch: int
                  channel_id, chunk_seq, epoch, v_pts, v_end_pts, is_disc, covered, len(muxed))
 
     if not covered:
-        state.mark_provisional(chunk_seq)
-        # Registered here, synchronously, not inside the spawned thread -
-        # see add_pending_audio_floor's own comment for why that gap would
-        # matter (a concurrent trim landing between "published uncovered"
-        # and "retry thread actually running" would slip through otherwise).
-        state.add_pending_audio_floor(epoch, v_pts)
+        # (marked provisional when it was published, see mark_provisional)
         threading.Thread(
             target=_resolve_late_audio_window,
             args=(channel_id, state, chunk_seq, vdata, epoch, v_pts, v_end_pts, is_disc),
@@ -2592,6 +2572,10 @@ def _audio_prefetch_loop(channel_id: str, state: '_ChannelState'):
 
         atext = _fetch(audio_url, tag='audio-prefetch:playlist', headers=state.headers)
         if not atext:
+            # wait like the video loop: a CDN that answers at once with an error (an expired session) was asked again at once,
+            # as fast as it answered, until the channel was closed
+            if state._audio_prefetch_stop.wait(timeout=state.seg_duration / 5):
+                break
             continue
 
         # Diagnostic only - see HLSPlaylist.ad_markers's docstring. Logged
@@ -2608,6 +2592,8 @@ def _audio_prefetch_loop(channel_id: str, state: '_ChannelState'):
             audio_key_urls, audio_ivs, audio_discs = HLSPlaylist.segment_keys(atext, abase)
         except Exception as exc:
             logger.debug('%s: audio playlist parse error: %s', channel_id, _redact(exc))
+            if state._audio_prefetch_stop.wait(timeout=state.seg_duration / 5):
+                break
             continue
 
         # See the matching call in _video_prefetch_loop: anchors the pacing
@@ -3210,9 +3196,7 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                 # CDN published a duplicate video segment (same PTS as the
                 # previous one) - common at content-transition boundaries
                 # where the encoder repeats the final frame. Simply not
-                # appending it produces no extra output window at all,
-                # replacing the old design's mark_duplicate/is_duplicate
-                # playlist-omission bookkeeping.
+                # appending it produces no extra output window at all.
                 logger.debug('%s/%s: Event: duplicate video PTS (CDN frame-repeat'
                              ' at splice) v_pts=%s | Action: drop, not appended to buffer',
                              channel_id, seq, v_pts)
@@ -3581,24 +3565,50 @@ class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+def video_quality() -> str:
+    """The setting "Video quality" of the proxy: 'highest' (the default), 'medium' or 'lowest'. A line that is too slow for the
+    stream of the highest variant (the player runs dry, the zap after a start of Enigma2 gives up) plays one of the lower ones."""
+    try:
+        from Components.config import config  # pylint: disable=import-outside-toplevel
+        return config.plugins.streamproxycockpit.video_quality.value
+    except (ImportError, AttributeError):
+        return 'highest'
+
+
+def pick_by_bandwidth(bandwidths: list, quality: str = 'highest') -> int:
+    """Index in *bandwidths* of the variant to play: the highest, the lowest, or the middle one ('medium': of an even number of
+    variants the lower of the two in the middle), -1 if the list is empty. Equal bandwidths: the first of them."""
+    if not bandwidths:
+        return -1
+    if quality == 'lowest':
+        return min(range(len(bandwidths)), key=lambda i: (bandwidths[i], i))
+    if quality == 'medium':
+        order = sorted(range(len(bandwidths)), key=lambda i: (bandwidths[i], i))
+        return order[(len(order) - 1) // 2]
+    return max(range(len(bandwidths)), key=lambda i: (bandwidths[i], -i))
+
+
 def _best_variant_line(lines: 'list[str]') -> int:
-    """Index in *lines* of the #EXT-X-STREAM-INF line of the variant with the highest bandwidth, -1 if there is none.
+    """Index in *lines* of the #EXT-X-STREAM-INF line of the variant to play (see video_quality: the one with the highest
+    bandwidth unless the setting says otherwise), -1 if there is none.
 
     The proxy muxes one video rendition per channel that everyone who plays or records it shares. Which one it was
     used to depend on whichever client asked for a playlist first: a recording starts the pipeline with the first
     variant of the master playlist, and a recording pipeline has no connection speed set, so it asks for the lowest.
-    A live viewer who wanted the highest then got the 640x360 one. The proxy chooses, and offers only that one."""
-    best = -1
-    best_bandwidth = -1
+    A live viewer who wanted the highest then got the 640x360 one. The proxy chooses, and offers only that one. The
+    setting is read when the master playlist is: a channel that runs keeps its variant until it is started again."""
+    indices = []
+    bandwidths = []
     for i, line in enumerate(lines):
         if line.startswith('#EXT-X-STREAM-INF:'):
             try:
                 bandwidth = int(HLSPlaylist.attr_value('BANDWIDTH', line) or 0)
             except ValueError:
                 bandwidth = 0
-            if bandwidth > best_bandwidth:
-                best, best_bandwidth = i, bandwidth
-    return best
+            indices.append(i)
+            bandwidths.append(bandwidth)
+    chosen = pick_by_bandwidth(bandwidths, video_quality())
+    return indices[chosen] if chosen >= 0 else -1
 
 
 class _FetchedText(str):
@@ -3712,8 +3722,8 @@ def _can_refresh(state: '_ChannelState') -> bool:
 
 
 def _has_empty_jwt(url: str) -> bool:
-    """Return True when *url* contains an empty jwt= token (jwt=& or jwt= at end)."""
-    return '?jwt=&' in url or url.endswith('?jwt=')
+    """Return True when *url* contains an empty jwt= token (jwt=& or jwt= at end, first parameter or not)."""
+    return re.search(r'[?&]jwt=(&|$)', url) is not None
 
 
 _AUTO_MASTER_RETRIES = 2      # extra attempts after a still-failing master fetch
@@ -3776,11 +3786,15 @@ def _window_lines(channel_id: str, advertise_seqs: list, window_meta: dict, live
 
 
 class HLSProxyHandler(BaseHTTPRequestHandler):
-    """Handles three URL patterns:
+    """Handles these URL patterns:
 
+        /auto/{channel_id}.m3u8         – entry point: a demuxed stream goes on to /master, a muxed one to LiveProxyMuxed
         /master/{channel_id}.m3u8       – master playlist (modified)
         /pl/{channel_id}/{idx}.m3u8     – variant playlist (merged)
         /seg/{channel_id}/{seq}.ts      – TS segment (merged)
+        /rec/{channel_id}.ts            – one continuous stream for a recording (RecordingProxyUnmuxed/RecordingProxyMuxed)
+        /mpl/{channel_id}.m3u8          – playlist of a muxed channel (LiveProxyMuxed)
+        /mseg/{channel_id}/{seq}.ts     – segment of a muxed channel (LiveProxyMuxed)
     """
 
     def log_message(self, format, *args):
@@ -3852,8 +3866,11 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
             return
         if self._left(channel_id, state):
             return
+        started = time.monotonic()
         resolved_master_url(state)
+        resolved = time.monotonic()
         text = _fetch(state.master_url, tag='handler:auto-master', headers=state.headers)
+        fetched = time.monotonic()
         if not text and _can_refresh(state):
             # Cold-slot miss: JWT was empty when the channel was registered
             # (prewarm hadn't completed yet).  Call the refresher, which runs
@@ -3883,11 +3900,13 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
         # proxy; all others, including those whose "Original" rendition has no URI (its audio is in the video
         # segments), are muxed streams and go to LiveProxyMuxed.
         needs_mux = HLSPlaylist.needs_audio_mux(text)
+        # where the time of a zap goes before the channel starts: looking the address up (a provider's own request), fetching the master playlist
+        logger.debug('%s: auto: address %.2fs, master playlist %.2fs', channel_id, resolved - started, fetched - resolved)
         if not needs_mux:
             # Plain muxed stream: LiveProxyMuxed keeps its ad breaks (discontinuities) from reaching the
             # decoder, or redirects Enigma2 straight to the real URL if the stream can't be processed.
             from . import LiveProxyMuxed  # deferred: LiveProxyMuxed imports from this module
-            LiveProxyMuxed.handle_auto(self, channel_id, state)
+            LiveProxyMuxed.handle_auto(self, channel_id, state, text)
             return
         # Demuxed stream – hand off to the muxing handler with pre-fetched text.
         self._handle_master(channel_id, text)
@@ -4086,8 +4105,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
                 # timeout (observed in production: "Invalid manifest" error
                 # from hlsdemux ~15s in, while this loop was still working
                 # through segment 100+ of a movie). Cap to a small head
-                # start (_AUDIO_PREPOPULATE_CAP, well under _MAX_AUDIO_RING -
-                # see its own comment for why) and let the background audio/
+                # start (_AUDIO_PREPOPULATE_CAP) and let the background audio/
                 # video pre-fetch threads (already started elsewhere, and
                 # paced by _PREFETCH_LEAD_SEGMENTS) pick up everything beyond
                 # this.
@@ -4182,13 +4200,12 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
 
         # Rewrite the video playlist: keep the CDN's own structural tags
         # (#EXTM3U, #EXT-X-VERSION, #EXT-X-TARGETDURATION, ...) but replace
-        # #EXT-X-MEDIA-SEQUENCE and every segment/#EXTINF/#EXT-X-DISCONTINUITY
-        # line with our own, built from state._ready_segs/_window_meta -
-        # chunk_seq output windows no longer correspond 1:1 to CDN video
-        # segments (see _cut_and_mux_next_window), so there's no longer a
-        # per-CDN-segment line to rewrite in place; a chunk simply isn't
-        # listed at all until it exists as a _ready_segs key, which replaces
-        # the old explicit is_ready()/is_duplicate() withholding checks.
+        # #EXT-X-MEDIA-SEQUENCE and every segment/#EXTINF line with our own
+        # (and #EXT-X-DISCONTINUITY for a vod channel only, see the note at the
+        # top of the file), built from state._ready_segs/_window_meta - the
+        # chunk_seq output windows don't correspond 1:1 to CDN video segments
+        # (see _cut_and_mux_next_window); a chunk isn't listed at all until
+        # it exists as a _ready_segs key.
         # #EXT-X-KEY is dropped unconditionally - the proxy always decrypts
         # before serving, so hlsdemux must never attempt a second
         # decryption pass on the cleartext output.
@@ -4323,7 +4340,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
             # Upgrade never landed within the deadline; serve the silence
             # version as a last resort rather than re-fetching/re-muxing on
             # demand below, which would just repeat the same full-budget
-            # search _resolve_late_audio already ran and lost.
+            # search _resolve_late_audio_window already ran and lost.
             logger.debug('%s/%s: cache hit %s bytes (provisional, upgrade never landed)%s',
                          channel_id, seq, len(provisional_fallback), self._request_info(state, seq, asked_at, asked_n))
             out = state.timeline_adjusted(seq, provisional_fallback)
@@ -4378,7 +4395,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
         text += f' newer={max(0, newest - seq)} request={asked_n}'
         meta = state._window_meta.get(seq)
         if meta is not None and meta.is_disc:
-            text += ' disc'   # the window that Enigma2 gets has a discontinuity tag in front of it: what it does around this one is of interest
+            text += ' disc'   # the window starts a new content (a vod playlist has a tag in front of it, a live one none): what the player does around it is of interest
         if now - asked_at >= 0.1:
             text += f' waited={now - asked_at:.2f}s'
         return text

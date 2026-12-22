@@ -13,3 +13,18 @@ msgstr "Auswahl einer Log-Stufe"
 
 msgid "Setup"
 msgstr "Einstellungen"
+
+msgid "Video quality"
+msgstr "Videoqualität"
+
+msgid "Which video quality is played when a stream offers several. Highest looks best; choose a lower one if your internet line is too slow for it (the picture stutters, or a channel does not start after a restart). Applies when the channel is started again."
+msgstr "Welche Videoqualität abgespielt wird, wenn ein Stream mehrere anbietet. Höchste sieht am besten aus; wähle eine niedrigere, wenn deine Internetleitung dafür zu langsam ist (das Bild ruckelt oder ein Sender startet nach einem Neustart nicht). Gilt ab dem nächsten Start des Senders."
+
+msgid "Highest"
+msgstr "Höchste"
+
+msgid "Medium"
+msgstr "Mittel"
+
+msgid "Lowest"
+msgstr "Niedrigste"

@@ -33,20 +33,18 @@
 #   (matters for anything that plays back a still-recording file, e.g.
 #   timeshift-style viewing of a recording in progress).
 #
-#   is_disc segments are the one remaining exception. Live playback wants
-#   their real (correctly discontinuous) PCR/PTS - gstreamer's hlsdemux is
-#   built to resync on a genuinely flagged discontinuity, and that's what
-#   made ad-transition audio/video pairing work at all. But a recording is
-#   read start-to-end (or from any seek point) by a single decoder that
-#   never expects the underlying clock to jump: observed on real playback of
-#   a recording, the video decoder stalls for a couple of seconds at each
-#   is_disc transition (ad content uses its own near-zero PTS timeline,
-#   wildly discontinuous from the main content's large absolute one) while
-#   audio - evidently more tolerant of a DTS jump - keeps playing through
-#   it. _rewrite_timeline below fixes this for the recording only: every
-#   is_disc segment's PCR/PTS/DTS get shifted by a running offset so they
-#   continue the recording's own timeline instead of genuinely jumping,
-#   without touching state._ready_segs itself (live playback is untouched).
+#   is_disc segments are the one remaining exception: state._ready_segs keeps
+#   their real PCR/PTS, which jump (ad content uses its own near-zero PTS
+#   timeline, far from the main content's large absolute one). A decoder
+#   that reads a recording start-to-end (or from any seek point) never
+#   expects the clock to jump: the video decoder stalled for a couple of
+#   seconds at each such transition while audio played through it.
+#   _rewrite_timeline below shifts every is_disc segment's PCR/PTS/DTS by a
+#   running offset so they continue the recording's own timeline, without
+#   touching state._ready_segs itself. Live playback gets the same kind of
+#   shift on its own (_ChannelState.assign_live_delta/timeline_adjusted, with
+#   this module's _rewrite_timeline) and a playlist without discontinuity
+#   tags, see the note at the top of LiveProxyUnmuxed.py.
 
 
 import threading

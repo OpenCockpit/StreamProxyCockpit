@@ -2,6 +2,7 @@
 <!--suppress XmlUnboundNsPrefix -->
 <setupxml>
 	<setup key="streamproxycockpit" title="Setup">
+		<item level="0" text="Video quality" description="Which video quality is played when a stream offers several. Highest looks best; choose a lower one if your internet line is too slow for it (the picture stutters, or a channel does not start after a restart). Applies when the channel is started again.">config.plugins.streamproxycockpit.video_quality</item>
 		<item level="2" text="Log level" description="Select debug log level.">config.plugins.streamproxycockpit.debug_log_level</item>
 	</setup>
 </setupxml>

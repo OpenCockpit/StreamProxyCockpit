@@ -17,6 +17,6 @@ class SetupScreen(Setup):
         self.setTitle(PLUGIN + " - " + _("Setup"))
 
     def keySave(self):
-        # the registration follows the settings as they change (see StreamProxy), only the log level needs applying
+        # the log level is the only setting, and it needs applying
         setLogLevel(log_levels[config.plugins.streamproxycockpit.debug_log_level.value])
         Setup.keySave(self)

@@ -13,3 +13,22 @@ msgstr ""
 
 msgid "Setup"
 msgstr ""
+
+msgid "Video quality"
+msgstr ""
+
+msgid ""
+"Which video quality is played when a stream offers several. Highest looks "
+"best; choose a lower one if your internet line is too slow for it (the "
+"picture stutters, or a channel does not start after a restart). Applies when "
+"the channel is started again."
+msgstr ""
+
+msgid "Highest"
+msgstr ""
+
+msgid "Medium"
+msgstr ""
+
+msgid "Lowest"
+msgstr ""
