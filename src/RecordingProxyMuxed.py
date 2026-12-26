@@ -24,6 +24,7 @@ import time
 from .Debug import logger
 from . import LiveProxyMuxed
 from .LiveProxyUnmuxed import resolved_master_url
+from .RecordingProxyUnmuxed import RecorderOutput
 
 _READ_WAIT = 1.0   # seconds a reader waits for the next segment before checking the channel and the client again
 _REOPEN_PAUSE = 2.0       # seconds before a stopped poller is restarted; grows while restarts bring no segment
@@ -107,5 +108,6 @@ def handle_recording(handler, channel_id, state):
     handler.send_response(200)
     handler.send_header('Content-Type', 'video/MP2T')
     handler.end_headers()
-    for chunk in _segments(channel, state):
-        handler.wfile.write(chunk)
+    with RecorderOutput(handler, channel_id) as output:
+        for chunk in _segments(channel, state):
+            output.write(chunk)

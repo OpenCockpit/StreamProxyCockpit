@@ -152,11 +152,6 @@ _MAX_AUDIO_BUFFER_BYTES = 50_000_000  # hard per-buffer size backstop, checked i
 #                              # generously (some 25-50 audio segments of 1-2 MB) so it only
 #                              # ever bites as a true backstop, not a routine eviction path
 #                              # competing with trim_before's own.
-_VIDEO_BUFFER_RETAIN_MARGIN_BYTES = 400000  # bytes of already-cut video kept behind the
-#                              # trim point in the current _RenditionBuffer. It was kept for an
-#                              # on-demand fallback of _handle_segment that re-derived a window
-#                              # from the buffer; that fallback is gone (_handle_segment re-serves
-#                              # the last window, see _serveLastSegment), nothing reads it now.
 _AUDIO_FETCH_WORKERS = 4       # parallel audio segment fetch threads
 _AUDIO_PREPOPULATE_CAP = 10    # max segments _handle_playlist's synchronous first-request
 #                              # pre-populate pass fetches: a small head start, the background
@@ -178,16 +173,6 @@ _LATE_AUDIO_WAIT_FACTOR = 2.0  # _resolve_late_audio_window's retry budget, x se
 #                              # recoveries and _fetch_one's own worst-case two-attempt retry
 #                              # (up to ~2 x seg_duration x 0.8 with no gap between attempts)
 #                              # without the pointless tail on a genuine gap.
-_EXACT_EXTINF = True           # the live playlist declares what the windows really are, and never changes it (state.window_durations):
-#                              # #EXTINF is the distance to the start of the next window on the served timeline, not the video pts
-#                              # range (end_pts - start_pts). Measured on ad breaks (CBS, 2026-11-05): the windows of an ad were declared 4.757 s and are
-#                              # 5.0 s long (150 frames at 30/s), the programme's are exact (5.000 s). A first version corrected the
-#                              # value only once the next window existed: the newest window of every playlist still had the short
-#                              # one, and a player keeps what it saw first. At the join after an ad the receiver's clock stepped back
-#                              # 0.84 s (/proc/stb/vmpeg/0/pts: the video 0.84 s late against the audio of the programme, which
-#                              # plays while the last pictures of the ad are still shown). Recordings of the same bytes, played by
-#                              # Enigma2's own player, do not do that. False restores the old EXTINF values (the live playlist has no
-#                              # discontinuity tags either way, see the note at the top of the file).
 _DISC_AUDIO_PEEK_WAIT = 5.0    # seconds _cut_and_mux_next_window's synchronous audio check waits for a disc-introducing window (not
 #                              # for every window), so that the window is published once, with its audio, and not cut without audio and
 #                              # swapped for a version with audio later (_resolve_late_audio_window). The audio of the first window after a
@@ -295,7 +280,9 @@ _FFMPEG_TIMEOUT = 30           # seconds; _ffmpeg_mux is a stream-copy (no trans
 #                              # the typically-observed sub-second mux time.
 _PTS_JUMP_TICKS = 20 * 90000   # a gap this big between two consecutive video frames of one rendition buffer is a splice of
 #                              # another stream that no #EXT-X-DISCONTINUITY announced (seen: +13.9 h at an ad break); a window
-#                              # ends in front of it and the next one starts after it, see _RenditionBuffer.cut
+#                              # ends in front of it and the next one starts after it, see _RenditionBuffer.cut_rest. A jump back
+#                              # of this size starts a new buffer (live), see _RenditionBuffer.jumped_back
+_VOD_SEGMENT_TRIES = 6         # VOD only: polls of the playlist in which a video segment can fail before the asset goes on without it
 _SILENCE_MAX_SECS = 20         # the silence _ffmpeg_mux makes for a window without audio never runs longer: a video with a
 #                              # timeline jump in it would make ffmpeg generate the whole gap (hours) and run into the timeout
 # All time budgets are derived per-channel from _ChannelState.seg_duration at runtime:
@@ -489,13 +476,13 @@ class _RenditionBuffer:
     rescanning the whole buffer on every call. append() keeps the segments
     in order (a segment that starts before the end of the buffer is
     refused); within a video segment the index is not sorted (B-frames are
-    sent before the pictures they are shown after), see cut() and
+    sent before the pictures they are shown after), see cut_rest() and
     _mux_whole_video_segment for what that means for a bisect.
     """
-    __slots__ = ('epoch', 'is_disc_epoch', 'first_window_emitted',
+    __slots__ = ('epoch', 'is_disc_epoch', 'first_window_emitted', 'cut_to',
                  'data', 'pts_list', 'off_list',
                  'last_pat_pmt', 'created_at', 'last_append_at', 'closed_at',
-                 'jump_next_pts', 'jump_skipped', 'disc_pending', 'served_to')
+                 'jump_next_pts', 'jump_skipped', 'disc_pending', 'served_to', 'last_seq')
 
     def __init__(self, epoch: int, is_disc_epoch: bool):
         self.epoch = epoch
@@ -507,6 +494,7 @@ class _RenditionBuffer:
         #                                    # see that call site's own comment for why a fresh
         #                                    # buffer is disc-like on every axis that matters here.
         self.first_window_emitted = False    # gates is_disc to exactly the first window cut from this buffer
+        self.cut_to = 0   # (video) index of the first entry that no window has yet, see cut_rest
         self.data = bytearray()
         self.pts_list: list = []
         self.off_list: list = []
@@ -514,13 +502,24 @@ class _RenditionBuffer:
         self.created_at = time.monotonic()
         self.last_append_at = self.created_at
         self.closed_at: 'float | None' = None
-        # What the last cut() found: an unflagged jump of the timeline (see _PTS_JUMP_TICKS) that ended the window, with the PTS
+        # What the last cut_rest() found: an unflagged jump of the timeline (see _PTS_JUMP_TICKS) that ended the window, with the PTS
         # that the next window starts at; a jump behind a lone leading frame, which was dropped with it; and whether the next
         # window is the first one after a jump (it is flagged as a discontinuity).
         self.jump_next_pts: 'int | None' = None
         self.jump_skipped = False
         self.disc_pending = False
         self.served_to: 'int | None' = None   # (audio) the end of the last range given out, see _slice_audio_for_window
+        self.last_seq: 'int | None' = None   # CDN sequence number of the last segment that was appended, see jumped_back
+
+    def jumped_back(self, seq: int, pts: int) -> bool:
+        """True if segment *seq*, which starts at *pts*, shows that the timeline went back without a #EXT-X-DISCONTINUITY (another
+        stream spliced in, the counterpart of the forward jump that cut_rest() looks for): append() would refuse it and everything after it
+        until the timeline has caught up, and the channel stands still. The caller goes on with a new buffer, as at a tag.
+
+        Only for a segment that comes after the last one in the playlist. One with a lower number is an old one that is fetched
+        again (a retry, a playlist that is stuck): that is what append() has to refuse."""
+        return (bool(self.pts_list) and self.last_seq is not None and seq > self.last_seq
+                and self.unwrap(pts) < self.pts_list[-1] - _PTS_JUMP_TICKS)
 
     def unwrap(self, pts: int) -> int:
         """*pts* (as read from the stream) on the same side of the 33-bit wrap as the last indexed PTS."""
@@ -576,95 +575,82 @@ class _RenditionBuffer:
         if pat_pmt is not None:
             self.last_pat_pmt = pat_pmt
 
-    def cut(self, start_pts: int, end_pts: 'int | None', partial: bool = False):
+    def cut(self, start_pts: int, end_pts: int, partial: bool = False):
         """Return (sliced_bytes, actual_start_pts, actual_end_pts) covering
         the buffered index entries in [start_pts, end_pts), or None if not
-        (yet) coverable. *end_pts*=None cuts everything currently buffered
-        from start_pts on (used to flush a closing epoch's remainder).
+        (yet) coverable. For the audio: the bisect needs a sorted index (the
+        windows of the video are cut by cut_rest).
 
-        A range with an end is covered when the last entry reaches it with its own duration (the spacing of the last two);
+        A range is covered when the last entry reaches its end with its own duration (the spacing of the last two);
         *partial* takes what there is of the range, for a buffer that gets nothing more.
-
-        The returned bytes are prepended with the buffer's most recently
-        observed PAT+PMT pair (see _scan_ts_index): a slice can start
-        mid-CDN-segment, where the nearest PAT/PMT in the original stream
-        may sit well before the slice's own start offset.
         """
         if not self.pts_list:
             return None
         start_i = bisect.bisect_left(self.pts_list, start_pts)
-        if end_pts is None and not self.first_window_emitted:
-            # The first video window starts where the buffer starts. The index is not sorted (B-frames, and the sound that a video
-            # rendition carries as well), so bisect can land behind the first entry and so behind the only keyframe: ffmpeg then
-            # dropped the video of the whole window (ad clips of Pluto). The later windows are left as bisect cuts them.
-            start_i = 0
         if start_i >= len(self.pts_list):
             return None
-        if end_pts is None:
-            # Always hold back the buffer's current last indexed entry
-            # rather than including it: the caller re-feeds this cut's own
-            # actual_end straight back in as the *next* call's start_pts
-            # (see _cut_and_mux_next_window), and bisect_left's inclusive
-            # semantics would re-match that exact same entry as the start
-            # of the next cut too - duplicating its bytes into both
-            # windows. Holding it back here means the next cut's start_i
-            # lands on this same not-yet-released entry, this time
-            # correctly picking up bytes from where this cut actually
-            # stopped (end_off below), not before it.
-            end_i = len(self.pts_list) - 2
-            if end_i < start_i:
-                return None
-        else:
-            last_duration = 0
-            if len(self.pts_list) > 1:
-                last_duration = max(0, min(self.pts_list[-1] - self.pts_list[-2], 90000))
-            if not partial and self.pts_list[-1] + last_duration < end_pts:
-                return None
-            end_i = bisect.bisect_left(self.pts_list, end_pts) - 1
-            if end_i < start_i:
-                return None
-        # A forward jump of the timeline that no #EXT-X-DISCONTINUITY announced (another stream spliced in): the window ends in
-        # front of it, the caller starts the next one after it (jump_next_pts) and flags that one as a discontinuity. Muxed as one
-        # window, the jump made ffmpeg generate hours of silence to fill it. A lone frame in front of the jump is dropped.
-        self.jump_next_pts = None
-        self.jump_skipped = False
-        i = start_i
-        while end_pts is None and i < end_i:   # only for the video window (a cut with an end is an audio slice of a known range)
-            if self.pts_list[i + 1] - self.pts_list[i] > _PTS_JUMP_TICKS:
-                if i == start_i:
-                    start_i = i + 1
-                    self.jump_skipped = True
-                    i = start_i
-                    continue
-                end_i = i
-                self.jump_next_pts = self.pts_list[i + 1]
-                break
-            i += 1
+        last_duration = 0
+        if len(self.pts_list) > 1:
+            last_duration = max(0, min(self.pts_list[-1] - self.pts_list[-2], 90000))
+        if not partial and self.pts_list[-1] + last_duration < end_pts:
+            return None
+        end_i = bisect.bisect_left(self.pts_list, end_pts) - 1
         if end_i < start_i:
             return None
-        start_off = self.off_list[start_i]
-        end_off = self.off_list[end_i + 1] if end_i + 1 < len(self.off_list) else len(self.data)
-        chunk = bytes(self.data[start_off:end_off])
-        if self.last_pat_pmt is not None:
-            chunk = self.last_pat_pmt + chunk
-        return chunk, self.pts_list[start_i], self.pts_list[end_i]
+        return self._slice(start_i, end_i), self.pts_list[start_i], self.pts_list[end_i]
 
-    def trim_before(self, pts: int, retain_bytes: int = 0):
-        """Drop the consumed prefix (bounding memory), keeping *retain_bytes*
-        behind the trim point (see _VIDEO_BUFFER_RETAIN_MARGIN_BYTES).
-        """
+    def cut_rest(self):
+        """The next window of the video: (bytes, PTS of its first entry, highest PTS), or None. It holds everything that was
+        appended since the last one, i.e. whole CDN segments: each window starts on the keyframe of its segment and ends with the
+        last picture that was sent.
+
+        What has been given out is remembered as an index (cut_to), not as a PTS: the index is in the order the pictures are sent,
+        which is not sorted (B-frames, and the sound that a video rendition carries as well). An earlier version looked the start
+        up by PTS and kept the last entry back for that: this last B-frame then stood in front of the keyframe of the next window,
+        where ffmpeg drops it - one picture was lost every 5 s.
+
+        A forward jump of the timeline that no #EXT-X-DISCONTINUITY announced (another stream spliced in) ends the window in front
+        of it, the next one starts after it and is flagged as a discontinuity (jump_next_pts, jump_skipped). Muxed as one window,
+        the jump made ffmpeg generate hours of silence to fill it. A lone frame in front of the jump is dropped. A single entry is
+        no window yet: it goes out with what comes after it."""
+        pts = self.pts_list
+        self.jump_next_pts = None
+        self.jump_skipped = False
+        start_i, end_i = self.cut_to, len(pts) - 1
+        if start_i > end_i:
+            return None
+        self.jump_skipped = start_i > 0 and pts[start_i] - pts[start_i - 1] > _PTS_JUMP_TICKS
+        for i in range(start_i, end_i):
+            if pts[i + 1] - pts[i] > _PTS_JUMP_TICKS:
+                if i > start_i:
+                    end_i = i
+                    self.jump_next_pts = pts[i + 1]
+                    break
+                start_i = i + 1
+                self.jump_skipped = True
+        end_pts = max(pts[start_i:end_i + 1])
+        if end_pts <= pts[start_i]:
+            return None
+        self.cut_to = end_i + 1
+        return self._slice(start_i, end_i), pts[start_i], end_pts
+
+    def _slice(self, start_i: int, end_i: int) -> bytes:
+        """The bytes of the index entries *start_i*..*end_i*, behind the buffer's most recently observed PAT+PMT pair (see
+        _scan_ts_index): a slice can start mid-CDN-segment, where the nearest PAT/PMT in the original stream may sit well before
+        the slice's own start offset."""
+        end_off = self.off_list[end_i + 1] if end_i + 1 < len(self.off_list) else len(self.data)
+        return (self.last_pat_pmt or b'') + bytes(self.data[self.off_list[start_i]:end_off])
+
+    def trim_before(self, pts: int):
+        """Drop the entries before *pts* and their bytes (bounding memory)."""
         i = bisect.bisect_left(self.pts_list, pts)
-        if i <= 0:
+        if i <= 0 or i >= len(self.off_list):
             return
-        cut_off = max(0, self.off_list[i] - retain_bytes)
-        if cut_off <= 0:
-            return
+        cut_off = self.off_list[i]
         del self.data[:cut_off]
-        self.off_list = [o - cut_off for o in self.off_list]
-        keep = bisect.bisect_left(self.off_list, 0)
-        if keep > 0:
-            self.pts_list = self.pts_list[keep:]
-            self.off_list = self.off_list[keep:]
+        self.off_list = [o - cut_off for o in self.off_list[i:]]
+        self.pts_list = self.pts_list[i:]
+        self.cut_to = max(0, self.cut_to - i)
 
     def trim_to_max_bytes(self, max_bytes: int):
         """Drop the oldest indexed entries (and their bytes) until this
@@ -946,7 +932,7 @@ class _ChannelState:
     __slots__ = ('master_url', 'url_refresher', '_headers', 'refresh_on_failure', 'session_param', '_master_lock',
                  'audio_url', 'variant_urls',
                  'seg_duration', 'last_access', 'audio_format',
-                 '_video_buf', '_video_cursor_pts', '_audio_chain', '_audio_bufs',
+                 '_video_buf', '_audio_chain', '_audio_bufs',
                  '_audio_epoch', '_audio_disc_seqs_seen', '_audio_appended_seqs', '_video_epoch',
                  '_next_chunk_seq', '_window_meta',
                  '_last_requested_seq', '_ready_segs',
@@ -955,7 +941,7 @@ class _ChannelState:
                  '_video_prefetch_thread', '_video_prefetch_stop', '_lock', '_cc_state',
                  '_cc_resync_pending', '_last_playlist_out', '_last_segment_out',
                  '_pending_audio_floors', '_vod_complete', '_video_preload', '_video_first_playlist',
-                 '_live_delta', '_live_expected', '_live_prev_end', '_live_gap',
+                 '_live_delta', '_live_expected', '_live_prev_end', '_live_gap', '_audio_end', '_audio_carry',
                  '_window_delta', '_shift_cache', '_extinf', '_disc_count', '_window_tails', '_last_cut_at',
                  '_log_stats', '_epoch_end_hold')
 
@@ -986,8 +972,6 @@ class _ChannelState:
         #                                 # matches the real stream instead of a hardcoded guess
         self._video_buf: '_RenditionBuffer | None' = None  # continuous current-epoch video buffer;
         #                                 # created by _video_prefetch_loop on (re)start
-        self._video_cursor_pts: 'int | None' = None  # start_pts of the next window to cut
-        #                                 # from _video_buf; None until the buffer's first append
         self._audio_chain: 'tuple[int, int] | None' = None  # (epoch, end) of the audio of the last window cut, see _audio_range
         self._audio_bufs: 'list[_RenditionBuffer]' = []  # newest-epoch-first; current epoch's
         #                                 # buffer plus up to _AUDIO_BUFFER_RETAIN_EPOCHS closed
@@ -1077,6 +1061,8 @@ class _ChannelState:
         self._live_expected = None       # where the next window should start, in shifted time
         self._live_prev_end = None       # end PTS of the previous window as muxed (unshifted)
         self._live_gap = _LIVE_GAP_TICKS  # measured distance between one window's end and the next one's start
+        self._audio_end: 'int | None' = None  # where the audio of the last window ends, in shifted time (None: not known), see _join_audio
+        self._audio_carry = 0             # ticks that the joins so far left over (> 0: a hole), see _join_audio
         self._window_delta: dict = {}    # chunk_seq -> the shift of that window
         self._extinf: dict = {}          # chunk_seq -> the #EXTINF the live playlist declares for it, decided once (see window_durations)
         self._window_tails: dict = {}    # chunk_seq -> (last continuity counter of each PID, windows since a discontinuity window), see _check_window_start
@@ -1259,8 +1245,8 @@ class _ChannelState:
                 # have such a stall were clean with it, and distorted when the shift was left as it was.)
                 delta = (self._live_expected - start_pts) & _TS_MASK
                 self._live_delta = delta - (1 << 33) if delta >= 1 << 32 else delta   # signed, 33-bit
-                # The gap between two windows is a property of the content (a movie has none, the windows of an ad have 0.235 s that
-                # the cut leaves out): the new content measures its own, from the usual gap on, instead of taking over the old one's.
+                # The gap between two windows (one frame) is a property of the content: the new content measures its own, from the
+                # usual gap on, instead of taking over the old one's.
                 self._live_gap = _LIVE_GAP_TICKS
             elif self._live_prev_end is not None:
                 gap = (start_pts - self._live_prev_end) & _TS_MASK
@@ -1289,6 +1275,8 @@ class _ChannelState:
         self._live_expected = None
         self._live_prev_end = None
         self._live_gap = _LIVE_GAP_TICKS
+        self._audio_end = None
+        self._audio_carry = 0
         self._window_delta.clear()
         self._extinf.clear()
         self._window_tails.clear()
@@ -1297,17 +1285,13 @@ class _ChannelState:
     def window_durations(self, seqs: list, metas: dict, deltas: dict) -> dict:
         """The #EXTINF (seconds) of each live window in *seqs* (in order), decided the first time the window is listed and
         never changed after: a player keeps the duration it saw first, and the stream time of everything after it is the sum of
-        them, so a value that changes from one playlist to the next, or that is shorter than the window, makes the timeline of
-        the player run behind the stream (see _EXACT_EXTINF).
+        them. That sum has to follow the served timeline.
 
-        The video pts range of a window (end_pts - start_pts) is shorter than the window: the pictures in front of its first
-        one (displayed before it) and the last frame are not in it. What is right is the distance to the start of the next
-        window on the served timeline, which a window that was just published (the newest in the list) does not have yet:
-        it gets the duration of the window before it, which the windows of a stream differ from by hundredths of a second.
-        The first window after a transition starts at its first picture, its range plus one gap is its duration."""
+        What is right is the distance to the start of the next window on the served timeline, also across a transition (that
+        timeline does not jump); the video pts range of a window (end_pts - start_pts) lacks the duration of the last frame. A
+        window that was just published (the newest in the list) has no next one yet: it gets its range plus one gap."""
         with self._lock:
             durations = {}
-            previous = None
             for n, seq in enumerate(seqs):
                 known = self._extinf.get(seq)
                 if known is None:
@@ -1316,22 +1300,17 @@ class _ChannelState:
                         continue
                     span = max(0.0, (meta.end_pts - meta.start_pts) / 90000.0)
                     following = metas.get(seqs[n + 1]) if n + 1 < len(seqs) else None
-                    if meta.is_disc:
-                        known = span + _LIVE_GAP_TICKS / 90000.0   # (not the measured gap: inside an ad that is the 0.24 s the cut leaves out)
-                    elif following is not None and not following.is_disc:
+                    known = span + self._live_gap / 90000.0   # the newest window: assign_live_delta expects the next one there
+                    if following is not None:
                         step = ((following.start_pts + deltas.get(seqs[n + 1], 0)) - (meta.start_pts + deltas.get(seq, 0))) & _TS_MASK
                         if step >= 1 << 32:
                             step -= 1 << 33
-                        known = step / 90000.0 if span <= step / 90000.0 <= span + 1.0 else span
-                    elif previous is not None and span <= previous <= span + 1.0:
-                        known = previous   # the newest window, or the last one in front of a transition
-                    else:
-                        known = span
+                        if span <= step / 90000.0 <= span + 1.0:
+                            known = step / 90000.0
                     self._extinf[seq] = known
                     while len(self._extinf) > _MAX_SEG_CACHE:
                         self._extinf.pop(next(iter(self._extinf)))
                 durations[seq] = known
-                previous = known
             return durations
 
     def timeline_adjusted(self, seq: int, data: bytes) -> bytes:
@@ -1626,7 +1605,7 @@ def _get_state(channel_id: str) -> '_ChannelState | None':
     return state
 
 
-def _ensure_pipeline(channel_id: str, state: '_ChannelState') -> bool:
+def _ensure_pipeline(channel_id: str, state: '_ChannelState') -> 'bool | None':
     """Make sure the fetch/prefetch pipeline for *channel_id* is running.
 
     Live playback drives /master then /pl itself (GStreamer following the
@@ -1641,7 +1620,11 @@ def _ensure_pipeline(channel_id: str, state: '_ChannelState') -> bool:
 
     Idempotent and safe to call repeatedly. Returns True if the channel
     needs muxing (demuxed audio); False if it's already a single continuous
-    rendition (nothing for this proxy to do) or the master fetch failed.
+    rendition (nothing for this proxy to do); None if the master playlist
+    can't be had (after the same retries as /auto), so nothing is known about
+    the stream. That used to be False as well: a single failed request at the
+    start of a recording made it a recording without sound, as the video
+    rendition was taken for a muxed stream.
 
     Gated on state.variant_urls being empty, not on the video prefetch
     thread's is_alive(): thread liveness alone left a narrow window - any
@@ -1675,15 +1658,19 @@ def _ensure_pipeline(channel_id: str, state: '_ChannelState') -> bool:
         return True
 
     if not resolved_master_url(state):
-        return False
+        return None
     text = _fetch(state.master_url, tag='ensure-pipeline:master', headers=state.headers)
     if not text and _can_refresh(state):
         fresh_url = state.url_refresher()
         if fresh_url:
             state.master_url = fresh_url
             text = _fetch(state.master_url, tag='ensure-pipeline:master-refreshed', headers=state.headers)
+    for attempt in range(_AUTO_MASTER_RETRIES):   # a transient failure, see _handle_auto
+        if text or state._audio_prefetch_stop.wait(timeout=_AUTO_MASTER_RETRY_DELAY):
+            break
+        text = _fetch(state.master_url, tag=f'ensure-pipeline:master-retry{attempt + 1}', headers=state.headers)
     if not text:
-        return False
+        return None
 
     needs_mux = HLSPlaylist.needs_audio_mux(text)
     if not needs_mux:
@@ -1816,7 +1803,10 @@ def _append_audio(state: '_ChannelState', channel_id: str, seq: int, disc: bool,
             s for s in state._audio_appended_seqs if s >= seq - _SEQ_REPROCESS_WINDOW
         }
         audio_disc = None
-        if disc and seq not in state._audio_disc_seqs_seen:
+        # (live only: the video of a vod asset has no such check, and the epochs of the two renditions have to stay together)
+        jumped_back = (not channel_id.startswith('vod') and bool(state._audio_bufs)
+                       and state._audio_bufs[0].jumped_back(seq, pts_offsets[0][1]))
+        if jumped_back or (disc and seq not in state._audio_disc_seqs_seen):
             # for the debug log: where the audio before the tag ended
             earlier_end = state._audio_bufs[0].pts_list[-1] if state._audio_bufs and state._audio_bufs[0].pts_list else None
             state._audio_epoch += 1
@@ -1834,6 +1824,8 @@ def _append_audio(state: '_ChannelState', channel_id: str, seq: int, disc: bool,
         before = len(state._audio_bufs[0].pts_list)
         state._audio_bufs[0].append(data, pts_offsets, pat_pmt)
         accepted = len(state._audio_bufs[0].pts_list) > before   # a segment that goes back in time is refused by the buffer
+        if accepted:
+            state._audio_bufs[0].last_seq = seq
         epoch_now = state._audio_bufs[0].epoch
         _prune_audio_bufs(state)
     if audio_disc is not None:
@@ -1841,8 +1833,9 @@ def _append_audio(state: '_ChannelState', channel_id: str, seq: int, disc: bool,
         # are counted separately, from their own tags, and have to stay together (see _MAX_AUDIO_EPOCH_LAG); the video epoch at this
         # moment shows which one is ahead, and the jump shows where the audio of the new epoch starts.
         first_pts = min(p for _, p in pts_offsets)
-        logger.debug('%s/%s: Event: audio CDN discontinuity tag | Action: audio_epoch -> %s (video_epoch=%s), the audio before it ended'
-                     ' at pts=%s, this segment starts at %s (%s)', channel_id, seq, audio_disc[0], audio_disc[1],
+        logger.debug('%s/%s: Event: %s | Action: audio_epoch -> %s (video_epoch=%s), the audio before it ended'
+                     ' at pts=%s, this segment starts at %s (%s)', channel_id, seq,
+                     'audio CDN discontinuity tag' if disc else 'unflagged jump back of the audio timeline', audio_disc[0], audio_disc[1],
                      audio_disc[2] if audio_disc[2] is not None else '-', first_pts,
                      f'{_signed_ticks(first_pts - audio_disc[2]) / 90000.0:+.3f}s' if audio_disc[2] is not None else 'first audio')
     # where each audio segment starts, to compare with the video segments (see the matching line of _video_prefetch_loop)
@@ -2015,19 +2008,75 @@ def _keep_lost_video(channel_id: str, vslice: bytes, aslice: 'bytes | None', mux
             logger.debug('cannot keep the %s of the window: %s', name, exc)
 
 
-def _audio_range(chain: 'tuple[int, int] | None', epoch: int, start_pts: int, end_pts: int, next_start_pts: 'int | None',
-                 is_disc: bool) -> 'tuple[int, int]':
+def _audio_range(chain: 'tuple[int, int] | None', epoch: int, start_pts: int, end_pts: int, is_disc: bool) -> 'tuple[int, int]':
     """The range of the audio of a live window whose video is [start_pts, end_pts].
 
-    The video window ends at its last index entry and the next one starts at the entry held back, which is later: audio cut to the
-    video range left the audio in between in neither window (a hole of one or more frames every 5 s). So the audio goes on to
-    *next_start_pts* (None: nothing follows on this timeline) and starts where the audio of the window before ended (*chain*)."""
-    if next_start_pts is not None:
-        end_pts = max(end_pts, next_start_pts)
+    It ends at the last picture of the video, not one frame later where the next window starts: the audio segments end only some
+    20 ms after the video segments, and a range that needs the next one would wait 5 s for it. So that the audio in between is not
+    missing in both windows, it starts where the audio of the window before ended (*chain*)."""
     if (chain is not None and not is_disc and chain[0] == epoch and abs(start_pts - chain[1]) < _AUDIO_CHAIN_TICKS
             and chain[1] < end_pts):
         start_pts = chain[1]
     return start_pts, end_pts
+
+
+def _audio_pid(ts: bytes) -> 'int | None':
+    """The PID of the first audio PES packet in *ts*."""
+    for off in range(0, len(ts) - 187, 188):
+        if ts[off] == 0x47 and ts[off + 1] & 0x40 and ts[off + 3] & 0x10:
+            pl = off + 4 + (1 + ts[off + 4] if ts[off + 3] & 0x20 else 0)
+            if ts[pl:pl + 3] == b'\x00\x00\x01' and 0xC0 <= ts[pl + 3] <= 0xDF:
+                return (ts[off + 1] & 0x1F) << 8 | ts[off + 2]
+    return None
+
+
+def _audio_slice_end(aslice: bytes) -> 'int | None':
+    """The PTS at which the audio of *aslice* is over (its last frame included), None if that can't be told."""
+    from .LiveProxyMuxed import _last_audio_duration, _pes_start_pts   # deferred: LiveProxyMuxed imports from this module
+    apid = _audio_pid(aslice)
+    pts = _pes_start_pts(aslice, apid) if apid is not None else None
+    duration = _last_audio_duration(aslice, apid) if pts else None
+    return (pts[-1] + duration) & _TS_MASK if duration else None
+
+
+def _join_audio(state: '_ChannelState', channel_id: str, aslice: bytes, a_pts: int, start_pts: int) -> 'tuple[bytes, int]':
+    """The audio of the first window of a new content (video from *start_pts* on), made to follow the audio of the window before
+    without a hole or an overlap: (audio, its first PTS).
+
+    The live audio decoder of the box plays the frames one after the other, whatever their timestamps say: a hole makes the sound
+    early from then on. The audio of a clip ends with its last picture, 20-47 ms in front of the next clip: 8 changes in an ad break
+    were 0.2 s, and after the second break (0.45 s) the sound was clearly early (2026-12-24, live only: a recording is played by its
+    timestamps). As in LiveProxyMuxed._continue_streams the join is made in whole frames, silent ones for a hole, and what is left
+    is carried into the next join, so that the error stays within half a frame instead of adding up."""
+    from .LiveProxyMuxed import _AUDIO_FILL_MAX, _adts_frame_ticks, _drop_audio_frames, _insert_silence   # deferred, see _audio_slice_end
+    with state._lock:
+        audio_end, expected = state._audio_end, state._live_expected
+    if audio_end is None or expected is None:
+        return aslice, a_pts
+    apid = _audio_pid(aslice)
+    frame = _adts_frame_ticks(aslice, apid) if apid is not None else None
+    if frame is None:
+        return aslice, a_pts
+    gap = _signed_ticks(expected + a_pts - start_pts - audio_end)   # > 0: a hole, < 0: an overlap (assign_live_delta puts start_pts at expected)
+    count = int(round((gap + state._audio_carry) / frame))          # silent frames to add (> 0), frames to drop (< 0)
+    changed = 0
+    if abs(count) > _AUDIO_FILL_MAX:
+        state._audio_carry = 0   # no join: audio is missing
+    else:
+        if count > 0 and a_pts >= count * frame:
+            filled = _insert_silence(aslice, apid, a_pts - count * frame, frame, count)
+            if filled is not None:
+                aslice, changed = filled, count
+        elif count < 0:
+            aslice, dropped = _drop_audio_frames(aslice, apid, -count, frame)
+            changed = -dropped
+        if changed:
+            aslice = _patch_continuity(aslice, {})[0]
+            a_pts -= changed * frame
+        state._audio_carry += gap - changed * frame
+    logger.debug('%s: audio join: %s of %.0f ms | Action: %s silent frame(s) added, %s frame(s) dropped, %.0f ms carried', channel_id,
+                 'hole' if gap >= 0 else 'overlap', abs(gap) / 90.0, max(0, changed), max(0, -changed), state._audio_carry / 90.0)
+    return aslice, a_pts
 
 
 def _video_payload(data: bytes) -> bytearray:
@@ -2163,7 +2212,7 @@ def _check_window_start(channel_id: str, state: '_ChannelState', seq: int, muxed
 
 def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
     """Cut one output window covering everything currently buffered in
-    state._video_buf from the cursor on, slice matching audio, mux, and
+    state._video_buf that no window has yet, slice matching audio, mux, and
     publish to state._ready_segs.
 
     Replaces the old per-CDN-segment mux call in _video_prefetch_loop.
@@ -2187,10 +2236,10 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
     which is the actual fix the windowed-buffer redesign was for; nothing
     about that benefit depends on how video's own boundaries are chosen.
 
-    state._video_buf/_video_cursor_pts are touched only by the video
+    state._video_buf is touched only by the video
     prefetch thread (this function is only ever called synchronously from
-    that same thread), so - like state._cc_state - they need no lock of
-    their own; only the state._ready_segs/_window_meta/_next_chunk_seq
+    that same thread), so - like state._cc_state - it needs no lock of
+    its own; only the state._ready_segs/_window_meta/_next_chunk_seq
     publish step below is shared with HTTP handler threads and
     _resolve_late_audio_window, and is locked accordingly.
 
@@ -2198,15 +2247,10 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
     to cut (e.g. called again with no new append since the last call).
     """
     vbuf = state._video_buf
-    cursor = state._video_cursor_pts
-    if vbuf is None or cursor is None:
-        return False
-    cut = vbuf.cut(cursor, None)
+    cut = vbuf.cut_rest() if vbuf is not None else None
     if cut is None:
         return False
     vslice, actual_start, actual_end = cut
-    if actual_end <= actual_start:
-        return False
 
     is_disc = vbuf.is_disc_epoch and not vbuf.first_window_emitted
     # Why the window is flagged, for the debug log: the first window of an epoch (the CDN's tag, or a buffer that was started over),
@@ -2224,8 +2268,7 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
                      channel_id, actual_end, vbuf.jump_next_pts)
     vbuf.first_window_emitted = True
 
-    a_from, a_to = _audio_range(state._audio_chain, vbuf.epoch, actual_start, actual_end,
-                                None if vbuf.jump_next_pts is not None else vbuf.pts_list[-1], is_disc)
+    a_from, a_to = _audio_range(state._audio_chain, vbuf.epoch, actual_start, actual_end, is_disc)
     state._audio_chain = (vbuf.epoch, a_to)
 
     audio_started = time.monotonic()
@@ -2239,6 +2282,17 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
     audio_wait = now - audio_started
     last_cut_at = state._last_cut_at
     state._last_cut_at = now
+
+    if is_disc and covered:
+        try:
+            aslice, a_pts = _join_audio(state, channel_id, aslice, a_pts, actual_start)
+        except Exception as exc:   # the join of the audio must never stop the channel
+            logger.debug('%s: audio join failed: %r', channel_id, exc)
+    try:
+        audio_end = _audio_slice_end(aslice) if covered else None
+    except Exception as exc:
+        logger.debug('%s: end of the audio not found: %r', channel_id, exc)
+        audio_end = None
 
     # reset_cc honors a pending late-audio-upgrade resync (see
     # _resolve_late_audio_window) - kept separate from is_disc itself so a
@@ -2267,6 +2321,7 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
             state._window_meta.pop(k, None)
         ring_windows = len(state._ready_segs)
         window_delta = state._window_delta.get(chunk_seq)
+        state._audio_end = (audio_end + state._live_delta) & _TS_MASK if audio_end is not None else None
         if not covered:
             state.mark_provisional(chunk_seq, vbuf.epoch, a_from)
         if is_disc:
@@ -2336,7 +2391,6 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
                          channel_id, chunk_seq, vbuf.epoch, audio_epoch_now)
             vbuf.mark_closed()
             state._video_buf = _RenditionBuffer(audio_epoch_now, is_disc_epoch=False)
-            state._video_cursor_pts = None
             state.set_video_epoch(audio_epoch_now)
             # Fresh buffer has no real continuity relationship to whatever
             # state._cc_state was chained from - see _cc_resync_pending's
@@ -2354,18 +2408,12 @@ def _cut_and_mux_next_window(channel_id: str, state: '_ChannelState') -> bool:
                          channel_id, chunk_seq, _MAX_AUDIO_EPOCH_LAG, vbuf.epoch, audio_epoch_now)
             vbuf.mark_closed()
             state._video_buf = _RenditionBuffer(audio_epoch_now, is_disc_epoch=False)
-            state._video_cursor_pts = None
             state.set_video_epoch(audio_epoch_now)
             with state._lock:
                 state._cc_resync_pending = True
             return True
 
-    # Not actual_end: cut() deliberately holds back vbuf's own current last
-    # indexed entry (see its own comment) so the next cut's start_i lands on
-    # that still-unreleased entry instead of re-matching the one just cut.
-    # (a window that ended in front of a jump of the timeline: the next one starts after it)
-    state._video_cursor_pts = vbuf.jump_next_pts if vbuf.jump_next_pts is not None else vbuf.pts_list[-1]
-    vbuf.trim_before(actual_start, retain_bytes=_VIDEO_BUFFER_RETAIN_MARGIN_BYTES)
+    vbuf.trim_before(actual_start)
     return True
 
 
@@ -2402,7 +2450,7 @@ def _mux_whole_video_segment(channel_id: str, state: '_ChannelState', epoch: int
                              pending_disc_ahead: bool = False):
     """VOD-only alternative to _cut_and_mux_next_window: mux one whole CDN
     video segment as its own output window, instead of slicing a sub-range
-    out of a continuous buffer via _RenditionBuffer.cut().
+    out of a continuous buffer (_cut_and_mux_next_window came to cut whole segments as well, see _RenditionBuffer.cut_rest).
 
     _RenditionBuffer.cut() locates its byte range with bisect() over
     pts_list, which requires pts_list to be sorted - true for audio (AAC
@@ -2521,6 +2569,45 @@ def _mux_whole_video_segment(channel_id: str, state: '_ChannelState', epoch: int
             state.set_video_epoch(audio_epoch_now)
             with state._lock:
                 state._cc_resync_pending = True
+
+
+def _flush_vod_pending(channel_id: str, state: '_ChannelState', epoch: int, pending: dict) -> int:
+    """Mux the VOD segment that _video_prefetch_loop holds back, when no segment follows it that gives it an exact end (the end of a
+    content or of the asset, a segment that is lost): its end is estimated. Returns the video epoch, which the mux may have resynced."""
+    _mux_whole_video_segment(channel_id, state, epoch, pending['vdata'], pending['v_pts'],
+                             _estimate_v_end_pts(pending['all_pts']), pending['is_disc'], pending['pending_disc_ahead'])
+    return state.current_video_epoch()
+
+
+def _start_video_epoch(channel_id: str, state: '_ChannelState', seq: int, event: str) -> int:
+    """A new content starts with video segment *seq* (*event*: how that is known, for the debug log): cut what is left of the
+    old one and go on with a new buffer. Returns the new video epoch. Called by _video_prefetch_loop only, on its thread."""
+    video_epoch = state.current_video_epoch() + 1
+    state.set_video_epoch(video_epoch)
+    logger.debug('%s/%s: Event: %s | Action:'
+                 ' flush partial window, video_epoch -> %s (audio_epoch=%s)',
+                 channel_id, seq, event, video_epoch, state.current_audio_epoch())
+    # Normally a no-op by the time we get here (every append is
+    # already fully cut into its own window immediately after it),
+    # kept as a defensive flush in case anything was ever left
+    # pending.
+    flush_first_seq = state._next_chunk_seq
+    while _cut_and_mux_next_window(channel_id, state):
+        pass
+    last_seq = state._next_chunk_seq - 1
+    if not channel_id.startswith('vod') and last_seq in state._ready_segs:
+        # The last window of the old content (cut when its segment arrived, a moment before this was handled, or in the flush
+        # just above): the player gets it together with the first window of the new content, see _EPOCH_END_HOLD_SECS
+        state.set_epoch_end_hold(min(flush_first_seq, last_seq), last_seq)
+    # Pick up any resync _cut_and_mux_next_window may have just
+    # applied while flushing (see _MAX_AUDIO_EPOCH_LAG) - it
+    # updates state._video_epoch directly, and the
+    # is_disc_epoch=True buffer created just below must not be
+    # tagged with a stale epoch number inconsistent with it.
+    video_epoch = state.current_video_epoch()
+    state._video_buf.mark_closed()
+    state._video_buf = _RenditionBuffer(video_epoch, is_disc_epoch=True)
+    return video_epoch
 
 
 # ── Audio pre-fetch thread ────────────────────────────────────────────────────
@@ -2828,6 +2915,8 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
     # all_pts, is_disc, pending_disc_ahead. None when nothing is
     # currently pending (channel start, or right after a flush).
     vod_pending_video: 'dict | None' = None
+    vod_failures: dict = {}    # VOD only: seq -> polls in which this segment could not be had, see _VOD_SEGMENT_TRIES
+    vod_lost = False           # VOD only: a segment was given up, the next one does not join the one before it
     fetched_seqs: set = set()
     idle_log_at = 0.0   # monotonic time of the last idle-poll diagnostic line
     # Seqs whose disc-boundary side effects (video_epoch bump, buffer
@@ -2839,7 +2928,7 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
     # #EXT-X-DISCONTINUITY tag and bump video_epoch a second time for one
     # real transition, permanently desyncing it from audio_epoch.
     bumped_disc_seqs: set = set()
-    # Seeded from state rather than hardcoded 0, and the buffer/cursor are
+    # Seeded from state rather than hardcoded 0, and the buffer is
     # always freshly (re)created here rather than reused across a thread
     # respawn (see _handle_playlist's is_alive() check): the audio side's
     # own counter - immune to this thread's restarts - has kept advancing
@@ -2877,7 +2966,6 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
         # physical reality _cc_resync_pending below already exists to
         # correct for; is_disc=True here is accurate, not false.
         state._video_buf = _RenditionBuffer(video_epoch, is_disc_epoch=True)
-        state._video_cursor_pts = None
         # Belt-and-suspenders with is_disc_epoch=True above (is_disc=True
         # already forces reset_cc=True in _cut_and_mux_next_window) - kept
         # so this path still gets a clean CC baseline even if is_disc_epoch
@@ -3022,45 +3110,9 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                     # real content transition. Flush it now with the
                     # estimate instead, using the *current* (pre-bump)
                     # video_epoch it actually belongs to.
-                    # pylint: disable=unsubscriptable-object
-                    # (false positive: astroid doesn't narrow a string-quoted
-                    # 'dict | None' annotation across an "is not None" block
-                    # guard - already checked two lines above)
-                    _mux_whole_video_segment(
-                        channel_id, state, video_epoch,
-                        vod_pending_video['vdata'], vod_pending_video['v_pts'],
-                        _estimate_v_end_pts(vod_pending_video['all_pts']),
-                        vod_pending_video['is_disc'], vod_pending_video['pending_disc_ahead'])
-                    # pylint: enable=unsubscriptable-object
+                    _flush_vod_pending(channel_id, state, video_epoch, vod_pending_video)
                     vod_pending_video = None
-                    video_epoch = state.current_video_epoch()
-                video_epoch += 1
-                state.set_video_epoch(video_epoch)
-                logger.debug('%s/%s: Event: CDN discontinuity tag | Action:'
-                             ' flush partial window, video_epoch -> %s (audio_epoch=%s)',
-                             channel_id, seq, video_epoch, state.current_audio_epoch())
-                # Normally a no-op by the time we get here (every append is
-                # already fully cut into its own window immediately below),
-                # kept as a defensive flush in case anything was ever left
-                # pending.
-                flush_first_seq = state._next_chunk_seq
-                while _cut_and_mux_next_window(channel_id, state):
-                    pass
-                last_seq = state._next_chunk_seq - 1
-                if not is_vod and last_seq in state._ready_segs:
-                    # The last window of the old content (cut when its segment arrived, a moment before this tag was handled, or in the flush
-                    # just above): the player gets it together with the first window of the new content, see _EPOCH_END_HOLD_SECS
-                    state.set_epoch_end_hold(min(flush_first_seq, last_seq), last_seq)
-                # Pick up any resync _cut_and_mux_next_window may have just
-                # applied while flushing (see _MAX_AUDIO_EPOCH_LAG) - it
-                # updates state._video_epoch directly, which this loop's own
-                # local video_epoch variable wouldn't otherwise reflect,
-                # leaving the is_disc_epoch=True buffer created just below
-                # tagged with a stale epoch number inconsistent with it.
-                video_epoch = state.current_video_epoch()
-                state._video_buf.mark_closed()
-                state._video_buf = _RenditionBuffer(video_epoch, is_disc_epoch=True)
-                state._video_cursor_pts = None
+                video_epoch = _start_video_epoch(channel_id, state, seq, 'CDN discontinuity tag')
 
             fetch_started = time.monotonic()
             preload = state._video_preload.pop(url, None)
@@ -3068,18 +3120,34 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
             if not vdata:
                 vdata = _fetch(url, binary=True, timeout=state.seg_duration * 0.8,
                                tag='video-prefetch:segment', headers=state.headers)
-            if not vdata:
-                continue
             fetch_secs = time.monotonic() - fetch_started   # for the debug log
 
             key_url = all_key_urls[i] if i < len(all_key_urls) else None
             iv_explicit = all_ivs[i] if i < len(all_ivs) else None
-            if key_url:
+            if vdata and key_url:
                 kb = AES128.fetch_key(key_url, _fetcher(state))
                 if kb:
                     vdata = AES128.decrypt(vdata, kb,
                                            AES128.iv(iv_explicit, seq))
             if not vdata or vdata[0] != 0x47:
+                if not is_vod:
+                    continue
+                # The segments of an asset are muxed in order, and the whole asset is in the playlist: going on with the next one
+                # here retried this one only after the last segment of the asset, and played it there. Stop at it and ask for it again
+                # in the next poll. A poll whose playlist can't be fetched does not count (the line is down, not the segment gone).
+                vod_failures[seq] = vod_failures.get(seq, 0) + 1
+                if vod_failures[seq] < _VOD_SEGMENT_TRIES:
+                    logger.debug('%s/%s: Event: video segment not available (%s of %s) | Action: try again, nothing after it is muxed before',
+                                 channel_id, seq, vod_failures[seq], _VOD_SEGMENT_TRIES)
+                    break
+                logger.debug('%s/%s: Event: video segment not available after %s tries | Action: go on without it',
+                             channel_id, seq, _VOD_SEGMENT_TRIES)
+                if vod_pending_video is not None:
+                    # not up to the start of the segment after the hole: the audio of the hole would go into this window
+                    video_epoch = _flush_vod_pending(channel_id, state, video_epoch, vod_pending_video)
+                    vod_pending_video = None
+                vod_lost = True
+                fetched_seqs.add(seq)
                 continue
 
             pts_offsets, pat_pmt = _scan_ts_index(vdata)
@@ -3096,21 +3164,19 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                 # segment - see _ffmpeg_mux's own warning). Approximates
                 # this window's PTS/duration from the buffer's last known
                 # position purely for playlist/mux purposes - never touches
-                # state._video_buf/_video_cursor_pts, since this segment was
+                # state._video_buf, since this segment was
                 # never actually indexed into that buffer.
                 logger.debug('%s/%s: Event: no PTS found in video segment'
                              ' | Action: mux standalone (approx PTS), skip buffer',
                              channel_id, seq)
                 if is_vod:
                     # VOD's whole-segment path (see _mux_whole_video_segment)
-                    # never populates state._video_buf/_video_cursor_pts, so
+                    # never populates state._video_buf, so
                     # this fallback needs its own last-known-position - the
                     # still-open pending segment (if any) serves double duty.
                     approx_start = vod_pending_video['v_pts'] if vod_pending_video else None
                 else:
-                    approx_start = state._video_cursor_pts
-                    if approx_start is None and state._video_buf.pts_list:
-                        approx_start = state._video_buf.pts_list[-1]
+                    approx_start = state._video_buf.pts_list[-1] if state._video_buf.pts_list else None
                 if approx_start is None:
                     approx_start = 0
                 approx_end = approx_start + int(state.seg_duration * 90000)
@@ -3149,7 +3215,7 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                 # answer already. So muxing is deferred one segment behind
                 # instead: each segment is held in vod_pending_video until
                 # the *next* segment's own real min(pts) gives its exact end
-                # boundary - exactly mirroring how live's cut(cursor, None)
+                # boundary - exactly mirroring how live's cut_rest()
                 # never estimates a boundary either, just uses whatever is
                 # actually, already there. _estimate_v_end_pts's fallback is
                 # used only where no successor will ever exist to ask
@@ -3158,7 +3224,7 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                 # is_disc branch).
                 all_pts = [p for _, p in pts_offsets]
                 v_pts = min(all_pts)
-                # False positive - see the flush call above for why.
+                # False positive: astroid doesn't narrow a string-quoted 'dict | None' annotation across "is not None".
                 # pylint: disable-next=unsubscriptable-object
                 if vod_pending_video is not None and v_pts == vod_pending_video['v_pts']:
                     # CDN published a duplicate video segment (same PTS as
@@ -3183,8 +3249,9 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                     video_epoch = state.current_video_epoch()
                 vod_pending_video = {
                     'vdata': vdata, 'v_pts': v_pts, 'all_pts': all_pts,
-                    'is_disc': is_disc, 'pending_disc_ahead': pending_disc_ahead,
+                    'is_disc': is_disc or vod_lost, 'pending_disc_ahead': pending_disc_ahead,
                 }
+                vod_lost = False
                 fetched_seqs.add(seq)
                 new_seqs += 1
                 continue
@@ -3203,8 +3270,14 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                 fetched_seqs.add(seq)
                 continue
 
+            if vbuf.jumped_back(seq, v_pts):
+                video_epoch = _start_video_epoch(channel_id, state, seq, 'unflagged jump back of the video timeline')
+                vbuf = state._video_buf
+
             before = len(vbuf.pts_list)
             vbuf.append(vdata, pts_offsets, pat_pmt)
+            if len(vbuf.pts_list) > before:
+                vbuf.last_seq = seq
             # fetch: how long the CDN needed for it, since_prev: the distance to the video segment before it (the CDN publishes every
             # 5 s: more is a late segment, and the window after it comes late too), bytes: its size
             appended_at = time.monotonic()
@@ -3214,8 +3287,6 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
                          'appended' if len(vbuf.pts_list) > before else 'REFUSED (goes back in time)', fetch_secs,
                          f'{appended_at - state._log_stats.video_at:.2f}s' if state._log_stats.video_at is not None else '-', len(vdata))
             state._log_stats.video_at = appended_at
-            if state._video_cursor_pts is None:
-                state._video_cursor_pts = v_pts
 
             fetched_seqs.add(seq)
             new_seqs += 1
@@ -3233,22 +3304,18 @@ def _video_prefetch_loop(channel_id: str, state: '_ChannelState',
             # baseline.
             video_epoch = state.current_video_epoch()
 
-        if is_vod and vod_pending_video is not None and '#EXT-X-ENDLIST' in vtext:
+        # (not when the loop above stopped at a segment that is to be tried again)
+        vod_all_fetched = is_vod and '#EXT-X-ENDLIST' in vtext and all(vseq + i in fetched_seqs for i in range(len(vsegs)))
+        if vod_pending_video is not None and vod_all_fetched:
             # This is genuinely the last segment of the whole VOD asset -
             # no further segment will ever arrive to give it a real end
             # boundary, so _estimate_v_end_pts's fallback is the correct
             # choice here (there's no "next real segment" case downstream
             # of this that it could ever wrongly shortcut ahead of).
-            _mux_whole_video_segment(
-                channel_id, state, video_epoch,
-                vod_pending_video['vdata'], vod_pending_video['v_pts'],
-                _estimate_v_end_pts(vod_pending_video['all_pts']),
-                vod_pending_video['is_disc'], vod_pending_video['pending_disc_ahead'])
+            video_epoch = _flush_vod_pending(channel_id, state, video_epoch, vod_pending_video)
             vod_pending_video = None
-            video_epoch = state.current_video_epoch()
 
-        if (is_vod and vod_pending_video is None and '#EXT-X-ENDLIST' in vtext
-                and vsegs and all(vseq + i in fetched_seqs for i in range(len(vsegs)))):
+        if vod_all_fetched and vsegs:
             if not state._vod_complete:
                 logger.debug('%s: Event: whole VOD asset fetched and muxed (segments %s-%s)'
                              ' | Action: advertise #EXT-X-ENDLIST', channel_id, vseq,
@@ -4224,7 +4291,7 @@ class HLSProxyHandler(BaseHTTPRequestHandler):
         insert_at = 1 if out and out[0].strip() == '#EXTM3U' else 0
         out.insert(insert_at, f'#EXT-X-MEDIA-SEQUENCE:{media_seq}')
         live_durations = None
-        if _EXACT_EXTINF and not channel_id.startswith('vod'):
+        if not channel_id.startswith('vod'):
             live_durations = state.window_durations(advertise_seqs, window_meta, window_delta)
         if channel_id.startswith('vod'):
             # Without #EXT-X-ENDLIST/#EXT-X-PLAYLIST-TYPE:VOD (deliberately

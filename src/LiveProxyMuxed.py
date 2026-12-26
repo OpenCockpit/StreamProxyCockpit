@@ -19,6 +19,8 @@
 #   - after a discontinuity the timeline (PCR/PTS/DTS) continues where the previous segment ended instead of
 #     jumping (_rewrite_timeline, the same approach as RecordingProxyUnmuxed), and the continuity counters are chained
 #     over all segments (_patch_continuity);
+#   - a segment that the CDN sends twice is left out (_is_repeat), and so is an ad clip if the player has fallen far
+#     behind (_hold_clip): some channels deliver more content than time passes;
 #   - the result is a ring of container-continuous segments (_MuxedChannel.ready) that is
 #     * served as a plain media playlist without #EXT-X-DISCONTINUITY (/mpl/{channel_id}.m3u8,
 #       /mseg/{channel_id}/{seq}.ts) for live playback, and
@@ -30,11 +32,12 @@
 #   A stream that can't be processed (fMP4 or byte-range segments, SAMPLE-AES, nothing but errors) is flagged
 #   unsupported; /auto then redirects to the CDN exactly as before.
 
+import hashlib
 import math
 import subprocess
 import threading
 import time
-from collections import OrderedDict, namedtuple
+from collections import OrderedDict, deque, namedtuple
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 from urllib.parse import urljoin
@@ -59,6 +62,10 @@ _MIN_TARGET = 3                # the shortest target duration advertised: hlsdem
 _PLAYER_CUSHION_SEGMENTS = 3   # hlsdemux starts this many segments before the end of the playlist, and keeps that distance while it plays
 _PLAYER_ACTIVE = 15.0          # a playlist asked for this recently: a player is watching the channel
 _MAX_READY = 40                # segments kept per channel; a reader further behind is moved forward
+_REPEAT_WINDOW = 3             # a segment that is the same as one of this many before it was sent twice, see _is_repeat
+_RESTART_WINDOW = 8            # segments that are remembered for the case that the CDN starts its numbering again
+_CATCH_UP_SECONDS = 40.0       # a player that has this much left to fetch is given one ad clip less, see _hold_clip
+_CLIP_MAX_SECONDS = 35.0       # ... of this length at most
 _IDLE_TIMEOUT = 60.0           # seconds without a request or reader before the poller stops
 _STALL_LIMIT = 90.0            # seconds without a new segment before the poller gives up
 _RESYNC_AFTER = 15.0           # seconds without a new segment, with the playlist behind us, before we follow it back
@@ -151,6 +158,13 @@ def _start_count(segments: 'list[Segment]') -> int:
     """How many of the newest *segments* of the CDN playlist a channel starts with: those it hands to the player
     and those it holds back."""
     return _back_count(segments) + _hold_count([seg.duration for seg in segments])
+
+
+def _signature(data: bytes) -> bytes:
+    """What two segments with the same content have in common: everything but the byte of each packet with the continuity counter."""
+    buf = bytearray(data)
+    buf[3::188] = bytes(len(range(3, len(buf), 188)))
+    return hashlib.md5(buf).digest()
 
 
 def _parse_media(text: str, base: str) -> MediaPlaylist:
@@ -658,6 +672,15 @@ class _MuxedChannel:
         self._remapped_from = None     # the layout that was last logged as given the PIDs of the first one
         self._last_playlist = -math.inf               # when a playlist was last asked for
         self._offered_end = None                      # (last segment of the playlist that was offered last, when)
+        self._player_at = None                        # the segment the live player asked for last, see playlist
+        self._recent: deque = deque(maxlen=_RESTART_WINDOW)   # signatures of the segments handled last, see _is_repeat
+        self._run_length = 0                          # how many segments came since the last discontinuity tag
+        self._restarted = False                       # the CDN has started its numbering again, the next segment is the first one
+        self._overlap: list = []                      # signatures of the segments that are expected once more after that
+        self._repeats = 0                             # segments left out in a row because they were sent twice
+        self._run_pts = None                          # first PTS (of the CDN) after the last discontinuity, None: not known
+        self._run_secs = 0.0                          # content since then
+        self._held: 'list | None' = None              # the segments of an ad clip that may be left out, see _hold_clip
         self._hold_until = 0.0                        # until when the newest segments are held back from it
         self._start_target = 1                        # segments in the ring before the channel counts as ready
         self._created = time.monotonic()
@@ -741,10 +764,13 @@ class _MuxedChannel:
         with self.cond:
             ready = list(self.ready.items())
             offered = self._offered_end
+            player_at = self._player_at
         if not ready:
             return None
         if offered is not None and time.monotonic() - offered[1] < _PLAYER_ACTIVE:
             end = offered[0]
+            if player_at is not None and player_at < end - _PLAYER_CUSHION_SEGMENTS:
+                end = player_at   # it is behind the end of the playlist, see playlist
         else:
             hold = min(_hold_count([duration for _seq, (_data, duration) in ready]), max(0, len(ready) - self._start_target))
             end = ready[len(ready) - 1 - hold][0]
@@ -754,8 +780,19 @@ class _MuxedChannel:
                 return seq
         return ready[-1][0]
 
+    def note_player(self, seq: int):
+        """The live player asked for segment *seq*."""
+        with self.cond:
+            self._player_at = seq
+
     def playlist(self) -> 'str | None':
-        """The media playlist for live playback: the newest segments (not all of them to a starting player)."""
+        """The media playlist for live playback: the newest segments (not all of them to a starting player).
+
+        A player that is behind gets the older ones as well, from the segment it asked for last on (as far as the ring goes). Pluto
+        delivers more content than time passes on some channels (Becker: 0.8 %, 20 s in 43 minutes), the player falls behind by
+        what _is_repeat and _hold_clip don't take out. With the newest six only, the segment it needed next was gone after a
+        while: hlsdemux went on near the end of the playlist, 20 s of the programme were missing and the decoder's clock jumped
+        (kernel: pts error, 6 times in 5.5 hours, 2026-12-24)."""
         with self.cond:
             ready = list(self.ready.items())
         if not ready:
@@ -764,8 +801,10 @@ class _MuxedChannel:
         with self.cond:
             if now - self._last_playlist > _SESSION_GAP:
                 self._hold_until = now + _HOLD_WINDOW
+                self._player_at = None
             self._last_playlist = now
             holding = now < self._hold_until
+            player_at = self._player_at
         hold = _hold_count([duration for _seq, (_data, duration) in ready]) if holding else 0
         hold = min(hold, max(0, len(ready) - self._start_target))   # a cold channel has only the segments the player starts with
         if len(ready) > hold:
@@ -790,6 +829,10 @@ class _MuxedChannel:
         with self.cond:
             self._offered_end = (items[-1][0], now)
         target = max(target, math.ceil(max(duration for _seq, (_data, duration) in items)) - 1)
+        if player_at is not None:   # (not part of the target: how often the player reloads does not depend on where it is)
+            while first > 0 and ready[first][0] > player_at:
+                first -= 1
+            items = ready[first:]
         out = ['#EXTM3U', '#EXT-X-VERSION:3', f'#EXT-X-TARGETDURATION:{target}', f'#EXT-X-MEDIA-SEQUENCE:{items[0][0]}']
         for seq, (_data, duration) in items:
             out.append(f'#EXTINF:{duration:.3f},')
@@ -919,6 +962,7 @@ class _MuxedChannel:
             if not self.status and self.ready:
                 self._set_status('ok')   # fewer segments than planned (one was lost): don't wait for more
             if media.endlist and (not segments or next_seq > segments[-1].seq):
+                self._release_clip('the stream ends')
                 logger.debug('%s: end of muxed playlist', self.channel_id)
                 return
             if not fresh:
@@ -934,6 +978,7 @@ class _MuxedChannel:
                     # stall, not a rewind, and following it "back" would replay the last few segments
                     next_seq = segments[max(0, len(segments) - _start_count(segments))].seq
                     self._lost = True
+                    self._restarted = True
                     last_progress = now
                     logger.debug('%s: media sequence went back to %s..%s, following it from %s',
                                  self.channel_id, segments[0].seq, segments[-1].seq, next_seq)
@@ -1106,15 +1151,15 @@ class _MuxedChannel:
         self._expected = self._v_end
         return out
 
-    def _load(self, seg: Segment) -> 'tuple[bytes, float, float] | None':
-        """Download, decrypt and remux *seg*: (remuxed data, seconds to fetch, seconds to remux), None if it can't be had."""
+    def _load(self, seg: Segment) -> 'tuple[bytes, float, float, bytes] | None':
+        """Download, decrypt and remux *seg*: (remuxed data, seconds to fetch, seconds to remux, signature), None if it can't be had."""
         t_start = time.monotonic()
         data = self._fetch_segment(seg)
         if data is None:
             return None
         t_fetched = time.monotonic()
         remuxed = self._normalize(data)
-        return remuxed, t_fetched - t_start, time.monotonic() - t_fetched
+        return remuxed, t_fetched - t_start, time.monotonic() - t_fetched, _signature(data)
 
     def _preload(self, segments: 'list[Segment]') -> 'dict[int, Future]':
         """Start loading *segments* at once. The start of a channel needs several of them and downloading and
@@ -1128,9 +1173,98 @@ class _MuxedChannel:
         loaded = preloaded.result() if preloaded is not None else self._load(seg)
         if loaded is None:
             logger.debug('%s: segment %s lost', self.channel_id, seg.seq)
+            self._release_clip('a segment was lost')
             self._lost = True
             return
-        remuxed, fetch_time, remux_time = loaded
+        if not self._is_repeat(seg, loaded[3]) and not self._hold_clip(seg, loaded):
+            self._publish(seg, loaded)
+
+    def _is_repeat(self, seg: Segment, signature: bytes) -> bool:
+        """True if *seg* is one of the segments just before it once more: it is left out. Pluto does that in the middle of a programme
+        (Becker, 2026-12-24: every 27 minutes the last 5 s, once the last 10 s, again, without a discontinuity tag). The scene was
+        seen twice and the stream was longer than the time it plays in. The segment after it goes on where the first one ended.
+
+        Only the segments since the last discontinuity tag count (a short clip that is shown again on purpose is no repeat), and
+        not without end: a channel that really repeats one picture for minutes must not stand still.
+
+        When the CDN has started its numbering again, its playlist begins with what was played last, tags or not: A B C, then
+        A B C D. These are left out in their order, up to the last one played: a clip that is shown over and over goes on."""
+        if self._restarted:
+            self._restarted = False
+            recent = list(self._recent)
+            if signature in recent:
+                self._overlap = recent[len(recent) - 1 - recent[::-1].index(signature):]
+        if self._overlap:
+            if signature == self._overlap.pop(0):
+                logger.debug('%s: segment %s was played before the numbering started again | Action: left out', self.channel_id, seg.seq)
+                return True
+            self._overlap = []
+        if seg.disc:
+            self._run_length = 0
+        window = min(len(self._recent), self._run_length, _REPEAT_WINDOW)
+        if not self.status or signature not in list(self._recent)[len(self._recent) - window:]:
+            self._recent.append(signature)
+            self._run_length += 1
+            self._repeats = 0
+            return False
+        if self._repeats >= _REPEAT_WINDOW:
+            return False   # until there is something new
+        self._repeats += 1
+        logger.debug('%s: segment %s is the same as one just before it | Action: left out', self.channel_id, seg.seq)
+        return True
+
+    def _player_behind(self) -> float:
+        """Seconds of content that the live player has not fetched yet, 0 if nobody watches."""
+        with self.cond:
+            if self._player_at is None or time.monotonic() - self._last_playlist > _PLAYER_ACTIVE:
+                return 0.0
+            return sum(duration for seq, (_data, duration) in self.ready.items() if seq > self._player_at)
+
+    def _hold_clip(self, seg: Segment, loaded: tuple) -> bool:
+        """Lets a player that is behind (see playlist) catch up in an ad break, by leaving out a clip. True if *seg* is not to be
+        published (yet).
+
+        No part of the programme may get lost, so a clip is only left out when all of it is known. Its segments are held back
+        from its first one on, the player has enough to fetch meanwhile; if the next discontinuity comes within _CLIP_MAX_SECONDS
+        it was a clip and is dropped, otherwise everything is published after all. Only content that starts at the same
+        timestamp of the CDN as the short piece before it is held at all: the clips of a break do, the programme has a
+        timeline of its own. So the first clip of a break and the programme behind it are always shown."""
+        duration = seg.duration if seg.duration > 0 else _DEFAULT_SEG_DURATION
+        if self._lost:
+            self._release_clip('segments were lost')
+            self._run_pts = None
+        elif seg.disc:
+            if self._held:
+                logger.debug('%s: ad clip of %.1f s (segments %s-%s), the player has %.0f s left to fetch | Action: left out to catch up',
+                             self.channel_id, self._run_secs, self._held[0][0].seq, self._held[-1][0].seq, self._player_behind())
+                self._held = None
+            before, length = self._run_pts, self._run_secs
+            self._run_pts, self._run_secs = _first_pts(loaded[0]), 0.0
+            if (before is not None and self._run_pts is not None and length <= _CLIP_MAX_SECONDS
+                    and abs(_signed33(self._run_pts - before)) < 90000 and self._player_behind() >= _CATCH_UP_SECONDS):
+                self._held = []
+        self._run_secs += duration
+        if self._held is None:
+            return False
+        self._held.append((seg, loaded))
+        if self._run_secs > _CLIP_MAX_SECONDS:
+            self._release_clip('longer than an ad clip')
+        return True
+
+    def _release_clip(self, reason: str):
+        """Publish the segments that were held back after all."""
+        held, self._held = self._held, None
+        if not held:
+            return
+        logger.debug('%s: segments %s-%s were held back | Action: published after all (%s)', self.channel_id, held[0][0].seq, held[-1][0].seq, reason)
+        lost, self._lost = self._lost, False
+        for seg, loaded in held:
+            self._publish(seg, loaded)
+        self._lost = lost
+
+    def _publish(self, seg: Segment, loaded: tuple):
+        """Put *seg* on the timeline and into the ring."""
+        remuxed, fetch_time, remux_time, _sig = loaded
         t_remuxed = time.monotonic()
         ts = _mark_idr_delimiters(remuxed)
         disc = seg.disc or self._lost
@@ -1172,11 +1306,14 @@ def get_channel(channel_id: str) -> '_MuxedChannel | None':
 def ensure_channel(channel_id: str, master_url_getter, headers_getter=None, inherit: 'Optional[_MuxedChannel]' = None, first_master=None) -> _MuxedChannel:
     """The running pipeline of *channel_id*, started if there is none (idempotent, like register_channel).
 
+    A pipeline that was told to stop is not a running one, even if its poller has not ended yet (it only sees the stop between two
+    requests to the CDN): zapping away and back in that time got it, and its playlist was gone a moment later.
+
     *inherit*: the pipeline this one replaces; a new one continues its timeline (see _MuxedChannel).
     *first_master*: the text of the master playlist that was just fetched (a new pipeline uses it instead of asking for it again)."""
     with _lock:
         channel = _channels.get(channel_id)
-        if channel is None or channel.closed:
+        if channel is None or channel.closed or channel.stopped:
             channel = _MuxedChannel(channel_id, master_url_getter, headers_getter, inherit, first_master)
             _channels[channel_id] = channel
             channel.start()
@@ -1231,6 +1368,8 @@ def handle_playlist(handler, channel_id: str):
 
 def handle_segment(handler, channel_id: str, seq: int):
     channel = get_channel(channel_id)
+    if channel is not None:
+        channel.note_player(seq)
     started = time.monotonic()
     item = channel.wait_for(seq, _SEGMENT_WAIT) if channel is not None else None
     waited = time.monotonic() - started

@@ -61,6 +61,63 @@ from .LiveProxyUnmuxed import _ensure_pipeline, _get_state, _first_pts, recordin
 _POLL_INTERVAL = 0.1
 _QUEUE_MAXSIZE = 64  # bounds memory if the HTTP client reads slower than segments arrive
 _PTS_MASK = (1 << 33) - 1  # PTS/DTS/PCR-base are all 33-bit fields with the same wraparound
+_FILL_AFTER = 6.0          # seconds without data before the recorder gets empty packets (it gives up after 10), see RecorderOutput
+_FILLER = (b'\x47\x1f\xff\x10' + b'\xff' * 184) * 44   # null packets, 8 kB: more than the 4 kB that its HTTP source reads at once
+
+
+class RecorderOutput:
+    """The response to a recorder: write() sends data, and while there is none for _FILL_AFTER seconds, null packets go out (PID
+    0x1fff, every player skips them). Use it as a context manager: no more packets after its end.
+
+    Enigma2's recorder takes 10 s without data for a lost source and connects again, and then writes from the start of the same
+    file on: what was recorded before is overwritten (OpenViX 6.9, 2026-12-25: three times in 2 hours of a Pluto channel, a
+    request for a playlist that ran into its timeout was enough). A thread does it, because the wait for data can be anywhere: for
+    a segment, for a poller that is started again, for the answer of the CDN. Nothing is sent before the first data."""
+
+    def __init__(self, handler, channel_id):
+        self._handler = handler
+        self._channel_id = channel_id
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._last_write = None   # when something was sent last, None: nothing yet
+        self._last_data = None    # ... and when it was data
+        self._filling = False
+        self._thread = threading.Thread(target=self._fill, name='spc-rec-filler', daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+    def write(self, data):
+        with self._lock:
+            now = time.monotonic()
+            if self._filling:
+                logger.debug('%s: recording: data again after %.0fs', self._channel_id, now - self._last_data)
+                self._filling = False
+            self._handler.wfile.write(data)
+            self._last_write = self._last_data = time.monotonic()
+
+    def _fill(self):
+        wait = _FILL_AFTER
+        while not self._stop.wait(wait):
+            with self._lock:
+                idle = 0.0 if self._last_write is None else time.monotonic() - self._last_write
+                if idle >= _FILL_AFTER and not self._stop.is_set():
+                    if not self._filling:
+                        logger.debug('%s: recording: no data for %.0fs | Action: null packets keep the recorder connected',
+                                     self._channel_id, idle)
+                        self._filling = True
+                    try:
+                        self._handler.wfile.write(_FILLER)
+                    except (OSError, ValueError):
+                        return   # the recorder is gone: the next write() finds that out
+                    self._last_write = time.monotonic()
+                    idle = 0.0
+            wait = max(0.05, _FILL_AFTER - idle)
 
 
 def _rw_ts_field(buf: bytearray, off: int, delta: int):
@@ -449,6 +506,12 @@ def _record_vod(handler, channel_id):
 
     Nothing is sent before the first segment is in, so a recorder gets an error status, not an empty file, if the
     asset can't be played (then the caller plays it as HLS)."""
+    with RecorderOutput(handler, channel_id) as output:
+        _follow_vod(handler, channel_id, output)
+
+
+def _follow_vod(handler, channel_id, output):
+    """The work of _record_vod; the data goes to *output*."""
     if channel_id in _vod_completed:
         # Enigma2's recorder takes the end of the stream for an interruption and connects again, to a new file
         # (<name>_001.ts): the asset must not be recorded a second time.
@@ -495,7 +558,7 @@ def _record_vod(handler, channel_id):
                     handler.send_header('Content-Type', 'video/MP2T')
                     handler.end_headers()
                     started = True
-                handler.wfile.write(data)
+                output.write(data)
                 written += len(data)
                 _vod_written[channel_id] = _vod_written.get(channel_id, 0.0) + duration
                 while len(_vod_written) > _VOD_WRITTEN_KEEP:
@@ -552,7 +615,14 @@ def handle_recording(handler, channel_id):
         # Recording connects straight here, never through /master or /pl, so
         # unlike live playback nothing else guarantees the prefetch threads
         # that fill state._ready_segs are running - see _ensure_pipeline.
-        if not _ensure_pipeline(channel_id, state):
+        needs_mux = _ensure_pipeline(channel_id, state)
+        if needs_mux is None:
+            # not known what the stream is: recorded as a muxed one, a stream with a separate audio rendition has no sound
+            logger.debug('%s: recording - master playlist not available, 502', channel_id)
+            handler.send_response(502)
+            handler.end_headers()
+            return
+        if not needs_mux:
             # no separate audio rendition: nothing for the pipeline above to mux, the channel is muxed already
             from . import RecordingProxyMuxed  # deferred: imports LiveProxyMuxed, which imports from this module
             RecordingProxyMuxed.handle_recording(handler, channel_id, state)
@@ -563,7 +633,8 @@ def handle_recording(handler, channel_id):
             handler.send_response(200)
             handler.send_header('Content-Type', 'video/MP2T')
             handler.end_headers()
-            for chunk in session.read_output():
-                handler.wfile.write(chunk)
+            with RecorderOutput(handler, channel_id) as output:
+                for chunk in session.read_output():
+                    output.write(chunk)
         finally:
             session.stop()
